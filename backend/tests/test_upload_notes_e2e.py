@@ -77,10 +77,24 @@ def test_upload_order_does_not_matter(kb_id):
         assert final["stats"]["resolved"] == 2
 
 
+def test_same_filename_in_two_kbs_is_isolated(kb_id):
+    """同名文件分别传进两个知识库：各落 kb_{id} 目录，内容互不覆盖。"""
+    other_kb = db.create_kb("第二知识库")
+    with TestClient(app) as client:
+        assert _upload(client, kb_id, [("同名笔记.md", NOTE_A)]).status_code == 200
+        assert _upload(client, other_kb, [("同名笔记.md", NOTE_B)]).status_code == 200
+
+    for kb, expected in ((kb_id, NOTE_A), (other_kb, NOTE_B)):
+        doc = db.list_documents(kb)[0]
+        path = db.document_path(doc)
+        assert path.parent == db.UPLOAD_DIR / f"kb_{kb}"
+        assert path.read_text(encoding="utf-8") == expected, "两个库的文件不能互相覆盖"
+
+
 def test_relink_backfills_documents_uploaded_before_upgrade(kb_id):
     """存量 .md（改造前上传，没有 note_title）点「重建双链」后应被补解析。"""
     doc = db.insert_document("旧笔记.md", ".md", 0, "", kb_id=kb_id)
-    path = db.UPLOAD_DIR / f"{doc}_旧笔记.md"
+    path = db.legacy_document_path(doc, "旧笔记.md")  # 模拟升级前的平铺位置
     path.write_text("# 旧笔记\n这段是 [[分布式共识]] 的补充说明。", encoding="utf-8")
     assert db.get_note_meta(doc)["title"] == "", "模拟改造前的存量文档"
 

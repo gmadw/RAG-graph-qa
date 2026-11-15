@@ -103,6 +103,22 @@ def fake_answer(messages):
     )
 
 
+@app.get("/v1/models")
+async def list_models():
+    """模型列表：让「探测模型」在没有真实 Key 时也能演示（含原生上下文窗口字段）。"""
+    return {
+        "object": "list",
+        "data": [
+            {"id": "mock", "object": "model", "owned_by": "mock",
+             "context_length": 32768, "max_completion_tokens": 4096},
+            {"id": "mock-embed", "object": "model", "owned_by": "mock",
+             "context_length": 8192},
+            {"id": "mock-rerank", "object": "model", "owned_by": "mock",
+             "context_length": 8192},
+        ],
+    }
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     body = await request.json()

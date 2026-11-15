@@ -76,7 +76,7 @@ prompt injection 内容。对来源不明的资料请关闭联网搜索，或只
 
 ```bash
 # 1. 默认仅监听本机
-python backend/run.py --host 127.0.0.1 --port 8000
+python backend/run.py --host 127.0.0.1 --port 8730
 
 # 2. 若要局域网访问，加 nginx 反向代理 + BasicAuth：
 # /etc/nginx/conf.d/rag.conf

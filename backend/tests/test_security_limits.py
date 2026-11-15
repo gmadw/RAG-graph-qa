@@ -65,7 +65,7 @@ def test_upload_size_limit_rolls_back(kb_id, monkeypatch):
         )
         assert r.status_code == 413
         assert db.list_documents(kb_id) == [], "超限文档不能残留记录"
-    uploads = list(db.UPLOAD_DIR.glob("*_big.md"))
+    uploads = list(db.UPLOAD_DIR.rglob("*_big.md"))
     assert uploads == [], "半截文件不能残留在磁盘上"
 
 
@@ -77,7 +77,7 @@ def test_upload_path_traversal_never_escapes_upload_dir(kb_id):
             files=[("files", ("../../etc/passwd", io.BytesIO(b"x"), "application/octet-stream"))],
         )
         assert r.status_code == 400  # .passwd 不在白名单 → 整体拒绝，不落盘
-        assert all(not p.name.endswith("passwd") for p in db.UPLOAD_DIR.iterdir())
+        assert all(not p.name.endswith("passwd") for p in db.UPLOAD_DIR.rglob("*"))
         # 合法扩展名 + 穿越前缀：应只剩文件名本体
         r2 = client.post(
             f"/api/documents/upload?kb_id={kb_id}",

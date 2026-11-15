@@ -11,6 +11,15 @@ TAG_A = "modelA::v1"
 TAG_B = "modelB::v1"
 
 
+async def _fake_embed(texts, return_usage=False):
+    """与插入向量同向，必然命中；使检索链路不依赖外部 embedding 服务。"""
+    vecs = [[1.0] * 8 for _ in texts]
+    if return_usage:
+        return vecs, {"prompt_tokens": 0, "completion_tokens": 0,
+                      "total_tokens": 0, "estimated": True}
+    return vecs
+
+
 def _add_vec_doc(kb_id, filename, texts, tag=TAG_A):
     did = db.insert_document(filename, ".md", 10, "", kb_id=kb_id)
     vecs = [np.full(8, float(i) + 1, dtype=np.float32) for i in range(len(texts))]
@@ -87,17 +96,26 @@ def test_vector_search_uses_cache_after_insert(kb_id, monkeypatch):
     tag = embed_tag(get_settings())
     _add_vec_doc(kb_id, "a.md", ["分布式共识算法的原理与实现"], tag=tag)
 
-    async def _fake_embed(texts, return_usage=False):
-        vecs = [[1.0] * 8 for _ in texts]  # 与插入向量同向，必然命中该块
-        if return_usage:
-            return vecs, {"prompt_tokens": 0, "completion_tokens": 0,
-                          "total_tokens": 0, "estimated": True}
-        return vecs
-
     monkeypatch.setattr(providers, "embed_texts", _fake_embed)
     hits, _, _ = _run(vector_search("分布式共识算法", top_k=3, kb_id=kb_id))
     assert hits, "入库后应立即能检索到"
     assert hits[0]["text"].startswith("分布式共识算法")
+
+
+def test_vector_search_multiple_chunks(kb_id, monkeypatch):
+    """回归：all_vectors 返回的 ids 是 numpy.ndarray，>=2 个分块时
+    `if not ids` 会抛 ValueError（数组真值歧义），导致问答阶段整体失败。
+    空值判断必须用 len()/size，不能用隐式布尔转换。
+    """
+    import app.providers as providers
+    from app.config import embed_tag, get_settings
+    from app.vectorstore import vector_search
+
+    tag = embed_tag(get_settings())
+    _add_vec_doc(kb_id, "a.md", ["分布式共识算法的原理", "分布式共识算法的实现"], tag=tag)
+    monkeypatch.setattr(providers, "embed_texts", _fake_embed)
+    hits, _, _ = _run(vector_search("分布式共识算法", top_k=3, kb_id=kb_id))
+    assert len(hits) == 2
 
 
 def _run(coro):

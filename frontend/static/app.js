@@ -37,6 +37,45 @@ function fmtSize(n) {
   return n + " B";
 }
 
+/* 数字输入取值：允许 0（表示不限制），非法值回落到默认值 */
+function clampInt(raw, min, max, fallback) {
+  const v = parseInt(raw, 10);
+  if (!Number.isFinite(v)) return fallback;
+  return Math.min(max, Math.max(min, v));
+}
+
+/* ================= 时间 ================= */
+/* 数据库 created_at 由 time.time() 写入（Unix 秒），按浏览器本地时区展示；
+   同时兼容毫秒时间戳，避免外部导入数据格式不一致时出现 1970 年。 */
+function toDate(ts) {
+  if (ts == null || ts === "") return null;
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return new Date(n > 1e12 ? n : n * 1000);
+}
+const _p2 = (n) => String(n).padStart(2, "0");
+
+function fmtDateTime(ts) {
+  const d = toDate(ts);
+  if (!d) return "";
+  return `${d.getFullYear()}-${_p2(d.getMonth() + 1)}-${_p2(d.getDate())} ${_p2(d.getHours())}:${_p2(d.getMinutes())}`;
+}
+function fmtDateTimeFull(ts) {
+  const d = toDate(ts);
+  if (!d) return "";
+  return `${fmtDateTime(ts)}:${_p2(d.getSeconds())}`;
+}
+function fmtChatTime(ts) {
+  const d = toDate(ts);
+  if (!d) return "";
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear()
+    && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  return sameDay
+    ? `今天 ${_p2(d.getHours())}:${_p2(d.getMinutes())}`
+    : `${_p2(d.getMonth() + 1)}-${_p2(d.getDate())} ${_p2(d.getHours())}:${_p2(d.getMinutes())}`;
+}
+
 /* ================= 知识库 ================= */
 let KBS = [];
 let currentKbId = null;
@@ -44,6 +83,18 @@ let currentKbId = null;
 function kbNameOf(id) {
   const k = KBS.find((x) => x.id === id);
   return k ? k.name : "未选择";
+}
+
+/* 当前库若是文件夹来源：显示目录路径并露出「重扫目录」入口 */
+function renderKbSource() {
+  const kb = KBS.find((k) => k.id === currentKbId);
+  const dir = (kb && kb.source_dir) || "";
+  const box = $("#kb-source");
+  const btn = $("#btn-rescan-kb");
+  if (!box || !btn) return;
+  box.style.display = dir ? "" : "none";
+  btn.style.display = dir ? "" : "none";
+  if (dir) $("#kb-source-path").textContent = dir;
 }
 
 async function loadKbs(selectId = null) {
@@ -59,6 +110,7 @@ async function loadKbs(selectId = null) {
   if (currentKbId != null) localStorage.setItem("kb_id", currentKbId);
   renderKbSelectors();
   renderKbTabs();
+  renderKbSource();
   const tip = $("#upload-kb-name");
   if (tip) tip.textContent = kbNameOf(currentKbId);
 }
@@ -94,6 +146,7 @@ async function setKb(kbId, opts = {}) {
   localStorage.setItem("kb_id", kbId);
   renderKbSelectors();
   renderKbTabs();
+  renderKbSource();
   const tip = $("#upload-kb-name");
   if (tip) tip.textContent = kbNameOf(kbId);
   if ($("#view-docs").classList.contains("active")) loadDocs();
@@ -112,18 +165,105 @@ $("#kb-tabs").addEventListener("click", (e) => {
   if (tab) setKb(parseInt(tab.dataset.id, 10));
 });
 
-$("#btn-new-kb").addEventListener("click", async () => {
-  const name = prompt("新知识库名称（如：产品手册 / 法规库 / 项目资料）：");
-  if (name == null) return;
-  if (!name.trim()) return toast("名称不能为空", false);
+/* ---------- 新建知识库：可选本地文件夹作为数据来源 ---------- */
+let kbBrowsePath = "";
+
+function openKbModal() {
+  $("#kb-name").value = "";
+  $("#kb-source-input").value = "";
+  $("#kb-browse-panel").style.display = "none";
+  $("#kb-error").textContent = "";
+  $("#kb-modal").classList.add("show");
+  setTimeout(() => $("#kb-name").focus(), 30);
+}
+
+function closeKbModal() {
+  $("#kb-modal").classList.remove("show");
+}
+
+function kbError(msg) {
+  $("#kb-error").textContent = msg || "";
+}
+
+/* 浏览器拿不到本地绝对路径，本地后端代为列目录；只列文件夹名，不读文件内容 */
+async function browseDirs(path) {
+  let data;
   try {
-    const r = await api("/api/kbs", { method: "POST", body: JSON.stringify({ name: name.trim() }) });
+    data = await api("/api/fs/dirs" + (path ? "?path=" + encodeURIComponent(path) : ""));
+  } catch (e) {
+    kbError(e.message);
+    return;
+  }
+  kbError("");
+  kbBrowsePath = data.path;
+  $("#kb-cur-path").textContent = data.path;
+  $("#kb-cur-path").title = data.path;
+  $("#kb-up").disabled = !data.parent;
+  $("#kb-browse-panel").dataset.parent = data.parent || "";
+  $("#kb-roots").innerHTML = (data.roots || [])
+    .map((p) => `<button class="kb-dir" data-path="${escapeHtml(p)}" style="width:auto">${escapeHtml(p)}</button>`)
+    .join("");
+  $("#kb-dir-list").innerHTML = data.dirs.length
+    ? data.dirs.map((d) => `<button class="kb-dir" data-path="${escapeHtml(d.path)}" title="${escapeHtml(d.path)}">${escapeHtml(d.name)}</button>`).join("")
+    : '<div class="kb-dir-empty">（没有子文件夹）</div>';
+}
+
+$("#kb-cancel").addEventListener("click", closeKbModal);
+$("#kb-modal").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) closeKbModal();
+});
+$("#kb-browse").addEventListener("click", async () => {
+  $("#kb-browse-panel").style.display = "";
+  await browseDirs($("#kb-source-input").value.trim());
+});
+$("#kb-dir-list").addEventListener("click", (e) => {
+  const btn = e.target.closest(".kb-dir");
+  if (btn) browseDirs(btn.dataset.path);
+});
+$("#kb-roots").addEventListener("click", (e) => {
+  const btn = e.target.closest(".kb-dir");
+  if (btn) browseDirs(btn.dataset.path);
+});
+$("#kb-up").addEventListener("click", () => {
+  const parent = $("#kb-browse-panel").dataset.parent;
+  if (parent) browseDirs(parent);
+});
+$("#kb-use-cur").addEventListener("click", () => {
+  if (kbBrowsePath) $("#kb-source-input").value = kbBrowsePath;
+  $("#kb-browse-panel").style.display = "none";
+});
+$("#kb-create").addEventListener("click", async () => {
+  const name = $("#kb-name").value.trim();
+  if (!name) return kbError("名称不能为空");
+  const sourceDir = $("#kb-source-input").value.trim();
+  const btn = $("#kb-create");
+  btn.disabled = true;
+  btn.textContent = "创建中…";
+  try {
+    const body = { name };
+    if (sourceDir) body.source_dir = sourceDir;
+    const r = await api("/api/kbs", { method: "POST", body: JSON.stringify(body) });
+    closeKbModal();
     await loadKbs();
     await setKb(r.id);
-    toast("知识库已创建");
+    if (r.scan) {
+      const s = r.scan;
+      toast(`知识库已创建：新增 ${s.added} 份、变更 ${s.updated} 份、移除 ${s.removed} 份` +
+        (s.failed.length ? `，${s.failed.length} 份读取失败` : ""));
+      loadDocs();
+    } else {
+      toast("知识库已创建");
+    }
   } catch (e) {
-    toast(e.message, false);
+    kbError(e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "创建";
   }
+});
+
+$("#btn-new-kb").addEventListener("click", async () => {
+  openKbModal();
 });
 
 $("#btn-rename-kb").addEventListener("click", async () => {
@@ -143,10 +283,29 @@ $("#btn-rename-kb").addEventListener("click", async () => {
   }
 });
 
+$("#btn-rescan-kb").addEventListener("click", async (e) => {
+  if (currentKbId == null) return;
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  btn.textContent = "扫描中…";
+  try {
+    const r = await api(`/api/kbs/${currentKbId}/source/scan`, { method: "POST" });
+    toast(`扫描完成：新增 ${r.added} 份、变更 ${r.updated} 份、移除 ${r.removed} 份` +
+      (r.failed.length ? `，${r.failed.length} 份读取失败` : ""));
+    loadDocs();
+  } catch (err) {
+    toast(err.message, false);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "重扫目录";
+  }
+});
+
 $("#btn-del-kb").addEventListener("click", async () => {
   if (currentKbId == null) return;
   const cur = KBS.find((k) => k.id === currentKbId);
-  if (!confirm(`确定删除知识库「${cur ? cur.name : ""}」？\n其下全部文档、分块与图谱关系将一并删除，且不可恢复。`)) return;
+  const extra = cur && cur.source_dir ? "\n（文件夹来源的原始文件不会被删除，只清理索引）" : "";
+  if (!confirm(`确定删除知识库「${cur ? cur.name : ""}」？\n其下全部文档、分块与图谱关系将一并删除，且不可恢复。${extra}`)) return;
   try {
     const r = await api("/api/kbs/" + currentKbId, { method: "DELETE" });
     toast(`已删除知识库（含 ${r.removed_docs} 份文档）`);
@@ -167,31 +326,52 @@ $("#nav").addEventListener("click", (e) => {
   const view = item.dataset.view;
   $$(".view").forEach((v) => v.classList.remove("active"));
   $("#view-" + view).classList.add("active");
+  if (view === "chat") {
+    // 切回问答视图：最后一条回答若仍是「生成中 / 未完成」占位，就从数据库跟踪刷新。
+    // 后端生成与连接已解耦，切页期间照样跑完并落库，这里负责把结果取回来。
+    if (currentChatId != null && !sending && lastBotIncomplete()) ensureChatFresh();
+    scrollChat(true);
+  }
   if (view === "docs") loadDocs();
   if (view === "graph") initGraph();
   if (view === "settings") loadSettings();
 });
 
+/* 浏览器标签页 / 预览面板重新可见时，也把后台已生成的回答取回来 */
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  if (!$("#view-chat").classList.contains("active")) return;
+  if (currentChatId != null && !sending && lastBotIncomplete()) ensureChatFresh();
+});
+
 /* ================= 聊天 ================= */
+const CHAT_ID_KEY = "chat_id";
 let currentChatId = null;
 let sending = false;
-let sendSeq = 0;          // 流式请求序号：切换会话/新对话后，旧响应自动失效
-let currentAbort = null;  // 当前流式请求的 AbortController
+let sendSeq = 0;          // 流式请求序号：切换会话/新对话后，旧响应停止渲染
+let restoring = false;    // 恢复历史消息时的防重入标志
 
-/* 主动中止进行中的流式回答，避免旧回答继续往已切换的会话里写数据 */
+/* 当前会话持久化到 localStorage：视图切换、页面刷新或预览面板重建后，
+   前端内存状态会全部丢失，靠这个 id 才能从数据库把问答记录取回来。 */
+function rememberChat(chatId) {
+  currentChatId = chatId;
+  if (chatId == null) localStorage.removeItem(CHAT_ID_KEY);
+  else localStorage.setItem(CHAT_ID_KEY, String(chatId));
+}
+function forgetChat() { rememberChat(null); }
+
+/* 切换会话 / 新对话：只让旧响应停止渲染，绝不取消 HTTP 请求。
+   以前这里会 abort()，服务端 SSE 生成器随即被取消，回答半途而废只留下
+   「本轮回答未完成」占位。现在生成已与连接解耦，保持请求读完，
+   后台才能把完整回答写进原会话，切回来就能看到。 */
 function stopActiveStream() {
   sendSeq++;
-  if (currentAbort) {
-    currentAbort.abort();
-    currentAbort = null;
-  }
+  stopChatRefresh();
   sending = false;
   $("#btn-send").disabled = false;
 }
 
-function newChat() {
-  stopActiveStream();
-  currentChatId = null;
+function showEmptyChat() {
   $("#msg-wrap").innerHTML = `
     <div class="empty" id="chat-empty">
       <div class="eicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></div>
@@ -204,6 +384,12 @@ function newChat() {
         <button class="sug" data-q="文档中提到了哪些流程或方法？">文档中提到哪些流程或方法？</button>
       </div>
     </div>`;
+}
+
+function newChat() {
+  stopActiveStream();
+  forgetChat();
+  showEmptyChat();
   loadChatList();
 }
 $("#btn-new-chat").addEventListener("click", newChat);
@@ -255,6 +441,13 @@ function estimateTokens(text) {
   return Math.max(1, Math.round(cjk + (text.length - cjk) / 4));
 }
 const fmtInt = (n) => (n || 0).toLocaleString("en-US");
+/* 上下文窗口/引用条数这类大数字：12345 → 12.3K，1000000 → 1M */
+function fmtCtx(n) {
+  n = +n || 0;
+  if (n >= 1000000) return (n / 1000000).toFixed(n % 1000000 ? 1 : 0) + "M";
+  if (n >= 1000) return (n / 1000).toFixed(n % 1000 ? 1 : 0) + "K";
+  return String(n);
+}
 
 /* 流式过程中的实时速率（按字符估算，最终被 stats 事件的精确值替换） */
 function updateLiveUsage(msgEl, acc, firstDeltaAt) {
@@ -280,26 +473,39 @@ function showUsage(msgEl, s) {
   if (s.ttft_ms != null) parts.push("首字 " + (s.ttft_ms / 1000).toFixed(2) + "s");
   if (s.tps) parts.push((+s.tps).toFixed(1) + " tok/s");
   parts.push("↑" + fmtInt(s.prompt_tokens) + " ↓" + fmtInt(s.completion_tokens));
+  if (s.reasoning_tokens) parts.push("💭 含思考 " + fmtInt(s.reasoning_tokens));
   const total = s.total_tokens || (s.prompt_tokens || 0) + (s.completion_tokens || 0);
   let line = parts.join(" · ") + " · 共 " + fmtInt(total) + " tokens";
+  // 模型原生上下文窗口（探测得到时才显示）：直观看本轮的输入+输出占了多少
+  if (s.context_window) {
+    const pct = total ? Math.min(100, (total / s.context_window) * 100) : 0;
+    const pctText = pct > 0 && pct < 1 ? pct.toFixed(1) : String(Math.round(pct));
+    line += " · 上下文 " + fmtCtx(total) + "/" + fmtCtx(s.context_window) + "（" + pctText + "%）";
+  }
   if (s.aux_tokens) line += "（另检索辅助 " + fmtInt(s.aux_tokens) + "）";
   if (s.estimated) line += " · 估算值";
   if (s.latency_ms) line += " · 总耗时 " + (s.latency_ms / 1000).toFixed(1) + "s";
   el.textContent = line;
-  el.title = "↑ 提示 tokens · ↓ 生成 tokens；「估算值」表示模型服务未返回精确用量，按字符数粗略折算";
+  el.title = "↑ 提示 tokens · ↓ 生成 tokens（含 💭 思考 tokens）· tok/s 只按正文输出计算；「估算值」表示模型服务未返回精确用量，按字符数粗略折算";
   el.style.display = "block";
 }
 
-function appendMsg(role, content = "", refs = null, msgId = null) {
+function appendMsg(role, content = "", refs = null, msgId = null, createdAt = null) {
   const empty = $("#chat-empty");
   if (empty) empty.remove();
+  // 数据库中已有 created_at 的历史消息用库里的时间；新发出的消息用客户端当前时间
+  const ts = createdAt == null ? Date.now() / 1000 : createdAt;
+  const d = toDate(ts);
+  const timeHtml = d
+    ? `<time class="msg-time" datetime="${d.toISOString()}" title="${escapeHtml(fmtDateTimeFull(ts))}">${escapeHtml(fmtDateTime(ts))}</time>`
+    : "";
   const wrap = document.createElement("div");
   wrap.className = "msg " + (role === "user" ? "user" : "bot");
   const avatar = role === "user" ? "我" : "AI";
   wrap.innerHTML = `
     <div class="avatar">${avatar}</div>
     <div class="bubble">
-      <div class="who">${role === "user" ? "你" : "知识库助手"}</div>
+      <div class="who"><span class="who-name">${role === "user" ? "你" : "知识库助手"}</span>${timeHtml}<button class="copy-btn" type="button" title="复制这段文本" aria-label="复制这段文本"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button></div>
       <div class="content"></div>
       <div class="refs-panel" style="display:none"></div>
       <div class="usage-line" style="display:none"></div>
@@ -395,8 +601,9 @@ async function sendQuery() {
   $("#btn-send").disabled = true;
   input.value = "";
   input.style.height = "auto";
-  appendMsg("user", query);
-  const botEl = appendMsg("bot", "", null);
+  const nowSec = Date.now() / 1000;
+  appendMsg("user", query, null, null, nowSec);
+  const botEl = appendMsg("bot", "", null, null, nowSec);
   const contentEl = botEl.querySelector(".content");
   contentEl.innerHTML = '<span class="pending-note">正在检索并生成回答…</span>';
 
@@ -419,19 +626,18 @@ async function sendQuery() {
     requestAnimationFrame(flushRender);
   }
   const seq = ++sendSeq;
-  const controller = new AbortController();
-  currentAbort = controller;
   try {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      signal: controller.signal,
       body: JSON.stringify({
         chat_id: currentChatId,
         query,
         mode: $("#chat-mode").value,
         kb_id: currentKbId,
         web: $("#web-search").checked,
+        // 空串 = 跟随「模型设置」里的默认思考深度；其它值只影响本次请求
+        reasoning: $("#chat-reasoning") ? $("#chat-reasoning").value : "",
       }),
     });
     if (!res.ok) {
@@ -439,13 +645,22 @@ async function sendQuery() {
       try { const j = await res.json(); if (j && j.detail) msg = j.detail; } catch (e) {}
       throw new Error(msg);
     }
+    // 响应头里的会话 id 在流开始之前就可用：此刻就落盘，
+    // 即便马上切页 / 刷新导致 SSE 中断，也知道该去哪个会话恢复记录。
+    const hdrChatId = parseInt(res.headers.get("X-Chat-Id") || "", 10);
+    if (Number.isFinite(hdrChatId) && hdrChatId > 0 && hdrChatId !== currentChatId) {
+      rememberChat(hdrChatId);
+      loadChatList();
+    }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      if (seq !== sendSeq) return;  // 已切到新对话/其他会话，丢弃旧响应
+      // 已切到新对话/其他会话：继续把响应读完但不渲染，保证后端这一轮
+      // 生成正常跑完并落库；中途 return 会让连接悬着，反而拖累服务端。
+      if (seq !== sendSeq) continue;
       buf += decoder.decode(value, { stream: true });
       const parts = buf.split("\n\n");
       buf = parts.pop();
@@ -456,7 +671,14 @@ async function sendQuery() {
         const ev = evMatch[1];
         let data = {};
         try { data = JSON.parse(dataMatch[1]); } catch (e) {}
-        if (ev === "meta") {
+        if (ev === "chat") {
+          // 会话 id 在流开始时即落盘：即使随后切页 / 刷新导致连接中断，
+          // 也能凭这个 id 从数据库恢复这轮问答记录。
+          if (data.chat_id && data.chat_id !== currentChatId) {
+            rememberChat(data.chat_id);
+            loadChatList();
+          }
+        } else if (ev === "meta") {
           showRefs(botEl, data.refs, data.graph_triples, data.graph_entities, data.search_query, data.web,
             { narrative: data.graph_narrative, paths: data.graph_paths, notes: data.notes });
         } else if (ev === "delta") {
@@ -471,7 +693,7 @@ async function sendQuery() {
           contentEl.innerHTML = renderMd(acc);
         } else if (ev === "end") {
           if (data.chat_id && data.chat_id !== currentChatId) {
-            currentChatId = data.chat_id;
+            rememberChat(data.chat_id);
             loadChatList();
           }
           if (data.message_id) botEl.dataset.msgId = data.message_id;
@@ -480,23 +702,66 @@ async function sendQuery() {
       }
     }
     if (seq !== sendSeq) return;
-    if (!acc) contentEl.innerHTML = '<span style="color:var(--muted)">（无输出，请检查设置中的模型配置）</span>';
+    if (!acc) contentEl.innerHTML = '<span style="color:var(--muted)">（未收到回答正文。可在「模型设置」调大「最大生成 token 数 / 自动续写轮数」，或调小引用条数后重试。）</span>';
   } catch (e) {
-    if (seq !== sendSeq || e.name === "AbortError") return;  // 用户主动切换导致的取消
+    if (seq !== sendSeq) return;  // 已切换会话：旧响应不再渲染
     hideUsage(botEl);
     contentEl.innerHTML = `<span style="color:var(--red)">请求失败：${escapeHtml(e.message)}。请确认模型设置正确。</span>`;
   } finally {
     if (seq === sendSeq) {
       sending = false;
       $("#btn-send").disabled = false;
-      if (currentAbort === controller) currentAbort = null;
       input.focus();
     }
   }
 }
 
+/* 复制某条消息的正文（不含引用面板、用量行等附属信息） */
+async function copyMessageText(btn) {
+  const msgEl = btn.closest(".msg");
+  const contentEl = msgEl && msgEl.querySelector(".content");
+  if (contentEl && contentEl.querySelector(".pending-note")) {
+    toast("回答还在生成中，稍后再复制", false);
+    return;
+  }
+  const text = (contentEl ? contentEl.innerText || contentEl.textContent : "").trim();
+  if (!text) {
+    toast("这条消息还没有可复制的内容", false);
+    return;
+  }
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      // 非安全上下文（http + 局域网 IP）没有 clipboard API，退回 execCommand
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    btn.classList.add("copied");
+    btn.title = "已复制";
+    toast("已复制到剪贴板");
+    setTimeout(() => { btn.classList.remove("copied"); btn.title = "复制这段文本"; }, 1200);
+  } catch (e) {
+    toast("复制失败：" + (e && e.message ? e.message : "浏览器不允许访问剪贴板"), false);
+  }
+}
+
 /* 历史会话 / 建议问题 / 引用跳转（事件委托） */
 $("#msg-wrap").addEventListener("click", async (e) => {
+  // 复制按钮：用户与助手两侧都有
+  const copyBtn = e.target.closest(".copy-btn");
+  if (copyBtn) {
+    e.stopPropagation();
+    copyMessageText(copyBtn);
+    return;
+  }
   // 空态建议问题：点一下即填入输入框
   const sug = e.target.closest(".sug");
   if (sug) {
@@ -555,8 +820,12 @@ async function loadChatList() {
     const el = document.createElement("div");
     el.className = "chat-item" + (c.id === currentChatId ? " active" : "");
     const kbMini = c.kb_name ? `<span class="kb-mini">${escapeHtml(c.kb_name)}</span>` : "";
-    el.innerHTML = `<span class="t">${escapeHtml(c.title || "对话")}${kbMini}</span><span class="x" title="删除">✕</span>`;
-    el.querySelector(".t").addEventListener("click", () => openChat(c.id, c.kb_id));
+    const when = fmtChatTime(c.created_at);
+    const timeHtml = when
+      ? `<span class="chat-time" title="${escapeHtml(fmtDateTimeFull(c.created_at))}">${escapeHtml(when)}</span>`
+      : "";
+    el.innerHTML = `<span class="t"><span class="ct">${escapeHtml(c.title || "对话")}</span>${kbMini}</span>${timeHtml}<span class="x" title="删除">✕</span>`;
+    el.addEventListener("click", () => openChat(c.id, c.kb_id));
     el.querySelector(".x").addEventListener("click", async (e) => {
       e.stopPropagation();
       try {
@@ -572,9 +841,122 @@ async function loadChatList() {
   }
 }
 
+/* 以数据库为准重建消息区：页面刷新、视图状态丢失、打开历史会话都走这里。
+   每条消息带 created_at，恢复后仍显示原始发送时间。 */
+function renderChatMessages(msgs) {
+  $("#msg-wrap").innerHTML = "";
+  if (!msgs || !msgs.length) {
+    showEmptyChat();
+    return;
+  }
+  for (const m of msgs) {
+    const el = appendMsg(m.role === "user" ? "user" : "bot", m.content, m.refs, m.id, m.created_at);
+    if (m.role !== "user" && m.refs && m.refs.length) showRefs(el, m.refs);
+    if (m.role !== "user" && m.stats) showUsage(el, m.stats);  // 历史回答的用量与速率
+  }
+}
+
+/* ===== 后台生成跟踪 =====
+   后端已把回答生成与 SSE 连接解耦：切页、切标签、预览面板重建都不会让生成
+   中断，完整回答会写进数据库。前端回到问答页时轮询当前会话，直到最后一条
+   助手消息变成完整回答，避免停留在「本轮回答未完成」的占位状态。 */
+let refreshTimer = null;
+let refreshSig = "";
+let refreshTries = 0;
+
+function stopChatRefresh() {
+  if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
+  refreshSig = "";
+  refreshTries = 0;
+}
+
+function isIncompleteAnswer(text) {
+  const t = (text || "").trim();
+  return !t || t.includes("正在检索并生成回答") || t.includes("本轮回答未完成")
+    || t.includes("未收到回答正文") || t.includes("（无输出");
+}
+
+function lastBotIncomplete() {
+  const bots = $$("#msg-wrap .msg.bot");
+  if (!bots.length) return true;
+  const c = bots[bots.length - 1].querySelector(".content");
+  return isIncompleteAnswer(c ? c.textContent : "");
+}
+
+async function ensureChatFresh() {
+  if (refreshTimer || sending || currentChatId == null) return;
+  const id = currentChatId;
+  refreshTries = 0;
+  refreshSig = "";
+
+  const tick = async () => {
+    refreshTimer = null;
+    if (currentChatId !== id || sending) return;
+    let msgs = [];
+    try {
+      msgs = await api(`/api/chats/${id}/messages`);
+    } catch (e) {
+      forgetChat();
+      showEmptyChat();
+      loadChatList();
+      return;
+    }
+    if (currentChatId !== id) return;
+    // 只在内容变化时重建 DOM，避免轮询期间反复闪烁
+    const sig = msgs.map((m) => `${m.id}:${(m.content || "").length}`).join("|");
+    if (sig !== refreshSig) {
+      refreshSig = sig;
+      renderChatMessages(msgs);
+      scrollChat(true);
+    }
+    const last = msgs.length ? msgs[msgs.length - 1] : null;
+    // 只跟踪「刚刚发生」的这一轮：占位若是十几分钟前的历史记录，
+    // 后台任务早已结束，继续轮询只是白白打接口。
+    // 阈值要覆盖多轮续写 + 单轮 120s 超时，否则生成还没结束就被判成历史记录。
+    if (last && last.created_at) {
+      const ts = last.created_at > 1e12 ? last.created_at / 1000 : last.created_at;
+      if (Date.now() / 1000 - ts > 900) return;
+    }
+    const done = last && last.role === "assistant" && !isIncompleteAnswer(last.content);
+    refreshTries++;
+    // 约 7.5 分钟：自动续写最多 5 轮 × 单轮 120s 超时，切走期间后台仍可能在生成
+    if (done || refreshTries >= 300) return;
+    refreshTimer = setTimeout(tick, 1500);
+  };
+  await tick();
+}
+
+/* 首屏恢复上次会话：先校验会话是否仍存在（可能已被删除），并同步其绑定的知识库。
+   问答消息在后端流式开始时就已落库，因此中断的生成也能恢复出已有内容。 */
+async function restoreLastChat(chatId) {
+  if (restoring) return;
+  restoring = true;
+  try {
+    const chats = await api("/api/chats");
+    const c = chats.find((x) => x.id === chatId);
+    if (!c) { forgetChat(); return; }
+    if (c.kb_id != null && KBS.some((k) => k.id === c.kb_id)) {
+      currentKbId = c.kb_id;
+      localStorage.setItem("kb_id", c.kb_id);
+      renderKbSelectors();
+      renderKbTabs();
+      const tip = $("#upload-kb-name");
+      if (tip) tip.textContent = kbNameOf(c.kb_id);
+    }
+    rememberChat(chatId);
+    const msgs = await api(`/api/chats/${chatId}/messages`);
+    renderChatMessages(msgs);
+    scrollChat(true);
+  } catch (e) {
+    forgetChat();
+  } finally {
+    restoring = false;
+  }
+}
+
 async function openChat(chatId, kbId) {
-  stopActiveStream();  // 切换历史会话时中止仍在进行的回答
-  currentChatId = chatId;
+  stopActiveStream();  // 旧回答停止渲染，但请求继续，让后端把完整回答写进原会话
+  rememberChat(chatId);
   // 会话绑定某个知识库：打开时同步切换当前知识库
   if (kbId != null && kbId !== currentKbId && KBS.some((k) => k.id === kbId)) {
     currentKbId = kbId;
@@ -585,25 +967,27 @@ async function openChat(chatId, kbId) {
     if (tip) tip.textContent = kbNameOf(kbId);
   }
   const msgs = await api(`/api/chats/${chatId}/messages`);
-  $("#msg-wrap").innerHTML = "";
-  for (const m of msgs) {
-    const el = appendMsg(m.role === "user" ? "user" : "bot", m.content, m.refs, m.id);
-    if (m.role !== "user" && m.refs && m.refs.length) showRefs(el, m.refs);
-    if (m.role !== "user" && m.stats) showUsage(el, m.stats);  // 历史回答的用量与速率
-  }
+  renderChatMessages(msgs);
   loadChatList();
   scrollChat(true);
 }
 
 /* ================= 文档库 ================= */
 let docsTimer = null;
+let docsSeq = 0;   // 请求序号：切换知识库后丢弃迟到的旧响应，避免列表显示成别的库
+let DOCS = [];     // 当前列表快照：删除确认需要区分「文件夹来源 / 上传副本」
 
 async function loadDocs() {
+  const seq = ++docsSeq;
   const q = currentKbId != null ? `?kb_id=${currentKbId}` : "";
   const docs = await api("/api/documents" + q);
+  if (seq !== docsSeq) return;  // 期间已切换知识库或发起了新请求
+  DOCS = docs;
   const tbody = $("#docs-tbody");
   tbody.innerHTML = "";
   $("#docs-empty").style.display = docs.length ? "none" : "block";
+  // 空表时连表头一起隐藏，避免留下一个空壳数据区
+  $("#docs-table-wrap").style.display = docs.length ? "" : "none";
   let totalChunks = 0, done = 0;
   for (const d of docs) {
     totalChunks += d.chunk_count;
@@ -618,8 +1002,11 @@ async function loadDocs() {
     const noteBadge = d.note_title
       ? `<span class="note-badge" title="Markdown 笔记标题（双链解析依据）">[[${escapeHtml(d.note_title)}]]</span>`
       : "";
+    const srcBadge = d.source_path
+      ? `<span class="doc-src-badge" title="来自文件夹：${escapeHtml(d.source_path)}（删除只移出索引，不会删原文件）">文件夹</span>`
+      : "";
     tr.innerHTML = `
-      <td class="doc-name" title="${escapeHtml(d.filename)}">${noteBadge}${escapeHtml(d.filename)}</td>
+      <td class="doc-name" title="${escapeHtml(d.source_path || d.filename)}">${srcBadge}${noteBadge}${escapeHtml(d.filename)}</td>
       <td class="num">${fmtSize(d.size)}</td>
       <td>${statusMap[d.status] || d.status}${d.error ? `<div class="err-tip" title="${escapeHtml(d.error)}">${escapeHtml(d.error)}</div>` : ""}</td>
       <td class="num">${d.chunk_count || "-"}</td>
@@ -716,7 +1103,11 @@ function tbodyEvents() {
       return;
     }
     if (btn.dataset.act === "del") {
-      if (!confirm("删除该文档及其全部分块与图谱关系？")) return;
+      const doc = DOCS.find((x) => String(x.id) === id);
+      const msg = doc && doc.source_path
+        ? "从索引中移除该文档及其分块与图谱关系？\n原始文件保留在原文件夹，不会被删除。"
+        : "删除该文档及其全部分块与图谱关系？";
+      if (!confirm(msg)) return;
       try {
         await api("/api/documents/" + id, { method: "DELETE" });
       } catch (err) {
@@ -961,6 +1352,142 @@ $("#entity-close").addEventListener("click", () => $("#entity-panel").classList.
 
 /* ================= 设置 ================= */
 let PRESETS = {};
+let SAVED_KEY_PROVIDERS = {};   // 后端按提供商归档的 Key 名单（只有 provider 名，无密钥）
+let DATA_MODELS = { llm: [], emb: [], rr: [], ocr: [] };  // 「探测模型」拿到的模型能力
+const PREFIX_SECTION = { llm: "llm", emb: "embedding", rr: "rerank", ocr: "ocr" };
+
+function modelCapability(pfx, modelId) {
+  const id = (modelId || "").trim();
+  if (!id) return null;
+  return (DATA_MODELS[pfx] || []).find((m) => m.id === id) || null;
+}
+
+/* 选中模型的能力说明：上下文窗口 / 输出上限，推测值会明确标注 */
+function renderModelHint(pfx) {
+  const hint = document.getElementById(pfx + "-model-hint");
+  if (!hint) return;
+  const input = document.getElementById(pfx + "-model");
+  const m = modelCapability(pfx, input ? input.value : "");
+  const bits = [];
+  if (pfx === "llm") {
+    // LLM 以设置里的数值为准（可手改，也是实际生效的值）
+    const ctx = clampInt($("#llm-context-length").value, 0, 20000000, 0);
+    const out = clampInt($("#llm-max-output").value, 0, 1000000, 0);
+    if (ctx) {
+      bits.push("上下文 <b>" + fmtInt(ctx) + "</b> tokens"
+        + (m && m.context_source === "hint" ? "（按模型名推测，可手改）" : ""));
+    }
+    if (out) bits.push("单次输出上限 <b>" + fmtInt(out) + "</b>");
+  } else if (m) {
+    if (m.context_length) bits.push("上下文 <b>" + fmtInt(m.context_length) + "</b> tokens");
+    if (m.max_output_tokens) bits.push("单次输出上限 <b>" + fmtInt(m.max_output_tokens) + "</b>");
+  }
+  hint.innerHTML = bits.join(" · ");
+}
+
+/* 把探测到的原生能力写进 LLM 的设置项，生成长度与检索规模会按它自动调整 */
+function applyModelCapability(pfx, modelId) {
+  const m = modelCapability(pfx, modelId);
+  if (!m || pfx !== "llm") return;
+  if (m.context_length) $("#llm-context-length").value = m.context_length;
+  if (m.max_output_tokens) $("#llm-max-output").value = m.max_output_tokens;
+  syncMaxTokensUI();
+}
+
+/* 「自动生成长度」：勾选时按原生上下文窗口推导，输入框只做展示 */
+function syncMaxTokensUI() {
+  const auto = $("#cfg-max-tokens-auto").checked;
+  const el = $("#cfg-max-tokens");
+  el.disabled = auto;
+  if (!auto) {
+    el.title = "手动值：0 = 不传该字段（交给服务端决定）；正数 = 单次生成的 token 上限";
+    return;
+  }
+  const ctx = clampInt($("#llm-context-length").value, 0, 20000000, 0);
+  const out = clampInt($("#llm-max-output").value, 0, 1000000, 0);
+  const v = out
+    ? Math.min(out, 131072)
+    : (ctx ? Math.min(Math.max(Math.round(ctx * 0.25), 2048), 65536) : 4096);
+  el.value = v;
+  el.title = "自动推导 = " + fmtInt(v) + " tokens（上下文 "
+    + (ctx ? fmtInt(ctx) : "未知") + " / 输出上限 " + (out ? fmtInt(out) : "未知")
+    + "）。取消勾选后可手填。";
+}
+
+/* 探测模型：先保存（探测走已保存的 URL/Key，打码 Key 不必在浏览器还原），再读 /models */
+let AUTO_PROBED = {};   // pfx -> 已自动探测过的 "base_url|api_key" 签名
+
+/* 用探测结果渲染模型下拉：空列表时退回自由输入框 */
+function renderModelSelect(pfx) {
+  const sel = document.getElementById(pfx + "-model-select");
+  const input = document.getElementById(pfx + "-model");
+  if (!sel || !input) return;
+  const list = DATA_MODELS[pfx] || [];
+  if (!list.length) {
+    sel.style.display = "none";
+    sel.innerHTML = "";
+    sel.onchange = null;
+    input.style.display = "";
+    return;
+  }
+  const cur = input.value.trim();
+  const inList = list.some((m) => m.id === cur);
+  // 当前模型不在探测结果里（手填的名字 / 列表里没有）：保留成一项，不能让输入框
+  // 被隐藏后「模型名看不见了」
+  const curOpt = cur && !inList
+    ? `<option value="${escapeHtml(cur)}">${escapeHtml(cur)}（当前值）</option>`
+    : "";
+  sel.innerHTML = '<option value="">— 选择模型 —</option>' + curOpt
+    + list.map((m) => {
+      const cap = m.context_length ? " · 上下文 " + fmtCtx(m.context_length) : "";
+      return `<option value="${escapeHtml(m.id)}">${escapeHtml(m.id)}${cap}</option>`;
+    }).join("")
+    + '<option value="__manual__">✎ 手动输入模型名…</option>';
+  sel.value = inList || cur ? cur : "";
+  sel.style.display = "";
+  input.style.display = "none";
+  sel.onchange = () => {
+    if (sel.value === "__manual__") {
+      sel.style.display = "none";
+      input.style.display = "";
+      input.focus();
+      return;
+    }
+    input.value = sel.value;
+    applyModelCapability(pfx, sel.value);
+    renderModelHint(pfx);
+  };
+}
+
+async function discoverModels(pfx, section) {
+  const btn = $("#" + pfx + "-discover");
+  const hint = $("#" + pfx + "-model-hint");
+  const input = $("#" + pfx + "-model");
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "探测中…";
+  hint.textContent = "正在读取模型列表…";
+  try {
+    await saveSettings(false);
+    AUTO_PROBED[pfx] = ($("#" + pfx + "-base-url").value.trim() + "|" + $("#" + pfx + "-api-key").value).trim();
+    const r = await api(`/api/settings/models/${section}`);
+    if (!r.ok) {
+      hint.textContent = "探测失败：" + (r.error || "未知原因");
+      return;
+    }
+    DATA_MODELS[pfx] = r.models || [];
+    renderModelSelect(pfx);
+    const withCtx = DATA_MODELS[pfx].filter((m) => m.context_length).length;
+    hint.innerHTML = `已探测到 <b>${DATA_MODELS[pfx].length}</b> 个模型`
+      + (withCtx ? `，其中 ${withCtx} 个带上下文信息` : "")
+      + "；选中即自动套用原生上下文窗口";
+  } catch (e) {
+    hint.textContent = "探测失败：" + e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
 
 function fillProviderSelect(sel, presets) {
   sel.innerHTML = Object.entries(presets)
@@ -971,6 +1498,7 @@ function fillProviderSelect(sel, presets) {
 async function loadSettings() {
   PRESETS = await api("/api/presets");
   const cfg = await api("/api/settings");
+  SAVED_KEY_PROVIDERS = cfg.saved_key_providers || {};
   const secs = [
     ["llm", "llm"],
     ["emb", "embedding"],
@@ -982,9 +1510,14 @@ async function loadSettings() {
     const c = cfg[sec] || {};
     $("#" + pfx + "-provider").value = c.provider || "custom";
     $("#" + pfx + "-base-url").value = c.base_url || "";
-    $("#" + pfx + "-api-key").value = c.api_key || "";
+    const keyEl = $("#" + pfx + "-api-key");
+    keyEl.value = c.api_key || "";
+    if (keyEl.dataset.originalPlaceholder) keyEl.placeholder = keyEl.dataset.originalPlaceholder;
     $("#" + pfx + "-model").value = c.model || "";
     applyPreset(pfx, c.provider, false);
+    // 保存后重新加载时保留刚才探测到的下拉列表，不用再点一次「探测模型」
+    renderModelSelect(pfx);
+    renderModelHint(pfx);
   }
   $("#rr-enabled").checked = !!(cfg.rerank && cfg.rerank.enabled);
   const oc = cfg.ocr || {};
@@ -996,6 +1529,19 @@ async function loadSettings() {
   $("#cfg-mode").value = rc.mode || "hybrid";
   $("#cfg-topk").value = rc.top_k || 6;
   $("#cfg-hops").value = rc.graph_hops || 2;
+  $("#cfg-native-context").checked = rc.use_native_context !== false;
+  // 老配置里存着 4096 之类的正数 → 视为手动值；只有「0 + auto」才是按原生窗口推导
+  const llmCfg = cfg.llm || {};
+  $("#llm-context-length").value = llmCfg.context_length || 0;
+  $("#llm-max-output").value = llmCfg.max_output_tokens || 0;
+  renderModelHint("llm");
+  $("#cfg-max-tokens-auto").checked = !!llmCfg.max_tokens_auto && !llmCfg.max_tokens;
+  // 0 是合法值（不传字段），不能用 `|| 4096` 兜底，否则用户填的 0 会被改回 4096
+  $("#cfg-max-tokens").value = llmCfg.max_tokens == null ? 0 : llmCfg.max_tokens;
+  syncMaxTokensUI();
+  $("#cfg-max-cont").value = llmCfg.max_continuations == null ? 4 : llmCfg.max_continuations;
+  $("#cfg-reasoning-level").value = llmCfg.reasoning_level || "";
+  $("#cfg-reasoning-protocol").value = llmCfg.reasoning_protocol || "auto";
   $("#cfg-build-graph").checked = !(cfg.graph && cfg.graph.build_on_upload === false);
   $("#cfg-completion").checked = !!(cfg.graph && cfg.graph.completion);
   $("#upload-graph-tip").style.display = $("#cfg-build-graph").checked ? "inline" : "none";
@@ -1004,6 +1550,13 @@ async function loadSettings() {
   $("#onto-entity-types").value = onto.entity_types || "";
   $("#onto-relation-types").value = onto.relation_types || "";
   $("#onto-filter-search").checked = !!onto.filter_search;
+  // 进入设置页时按开关状态折叠/展开 rr / OCR / 本体字段区
+  syncToggleFields();
+  // 记下当前 URL+Key：进入设置页时不该因为「字段失焦」就自动探测一遍
+  ["llm", "emb", "rr", "ocr"].forEach((pfx) => {
+    AUTO_PROBED[pfx] = ($("#" + pfx + "-base-url").value.trim() + "|"
+      + $("#" + pfx + "-api-key").value).trim();
+  });
 }
 
 function applyPreset(pfx, providerKey, clearKey = true) {
@@ -1013,6 +1566,13 @@ function applyPreset(pfx, providerKey, clearKey = true) {
   // 不能把用户手填的地址（如 Ollama 跑在别的机器上）冲回默认值
   // 切到「自定义」时预设的 base_url / model 是空串，也要清空，否则会残留上一家的值
   if (clearKey) $("#" + pfx + "-base-url").value = p.base_url || "";
+  // 用户主动切换提供商：上一家的探测结果全部失效，回到自由输入
+  if (clearKey) {
+    DATA_MODELS[pfx] = [];
+    renderModelSelect(pfx);
+    const mHint = document.getElementById(pfx + "-model-hint");
+    if (mHint) mHint.textContent = "";
+  }
   const modelField = $("#" + pfx + "-model");
   const listId = (pfx === "rr" ? "rr" : pfx) + "-models";
   const dl = document.getElementById(listId);
@@ -1057,7 +1617,60 @@ function applyPreset(pfx, providerKey, clearKey = true) {
 
 // ocr 曾经漏在这份名单外，导致 OCR 卡片切换提供商时 Base URL 与模型名都不跟着变
 ["llm", "emb", "rr", "ocr"].forEach((pfx) => {
-  $("#" + pfx + "-provider").addEventListener("change", (e) => applyPreset(pfx, e.target.value, true));
+  $("#" + pfx + "-provider").addEventListener("change", (e) => {
+    const prov = e.target.value;
+    applyPreset(pfx, prov, true);
+    // 后端按 provider 分别记住了每家的 Key。有记录时回填打码占位，
+    // 保存时服务端据此取回真实 Key，切换回来不必重新输入；没有记录才清空。
+    const keyEl = $("#" + pfx + "-api-key");
+    if (!keyEl.dataset.originalPlaceholder) keyEl.dataset.originalPlaceholder = keyEl.placeholder;
+    const saved = (SAVED_KEY_PROVIDERS[PREFIX_SECTION[pfx]] || []).includes(prov);
+    keyEl.value = saved ? "••" : "";
+    keyEl.placeholder = saved
+      ? "已保存该提供商的 Key，直接保存即可自动恢复"
+      : keyEl.dataset.originalPlaceholder;
+    if (saved) {
+      const label = PRESETS[prov] ? PRESETS[prov].label : prov;
+      toast(`已记住「${label}」的 Key，无需重新输入`);
+    }
+  });
+});
+
+/* 探测模型按钮 + 模型名手输后的能力提示 */
+["llm", "emb", "rr", "ocr"].forEach((pfx) => {
+  const btn = document.getElementById(pfx + "-discover");
+  if (btn) btn.addEventListener("click", () => discoverModels(pfx, PREFIX_SECTION[pfx]));
+  const input = document.getElementById(pfx + "-model");
+  if (input) {
+    input.addEventListener("change", () => {
+      applyModelCapability(pfx, input.value);
+      renderModelHint(pfx);
+    });
+  }
+  // 填完 Base URL / API Key 就自动探测一次：用户不必先想到去点按钮。
+  // 只在「这对 URL+Key 还没探测过」时触发，避免每次失焦都打网络请求。
+  ["base-url", "api-key"].forEach((suffix) => {
+    const el = document.getElementById(pfx + "-" + suffix);
+    if (!el) return;
+    el.addEventListener("change", () => {
+      const base = $("#" + pfx + "-base-url").value.trim();
+      const key = $("#" + pfx + "-api-key").value;
+      if (!/^https?:\/\//i.test(base)) return;
+      // 云端服务没有 Key 必然 401，不必白发一次请求；本地服务允许空 Key
+      const isLocal = /\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(base);
+      if (!key && !isLocal) return;
+      const sig = (base + "|" + key).trim();
+      if (AUTO_PROBED[pfx] === sig) return;
+      discoverModels(pfx, PREFIX_SECTION[pfx]);
+    });
+  });
+});
+$("#cfg-max-tokens-auto").addEventListener("change", syncMaxTokensUI);
+["llm-context-length", "llm-max-output"].forEach((id) => {
+  $("#" + id).addEventListener("input", () => {
+    syncMaxTokensUI();
+    renderModelHint("llm");
+  });
 });
 
 async function testConn(pfx, section) {
@@ -1093,7 +1706,24 @@ function updateOcrTip() {
     : "未启用 OCR：扫描件 PDF 与图片无文字层，无法提取文字（可在「模型设置 → 文档 OCR」开启）";
   tip.style.color = on ? "var(--muted)" : "var(--red)";
 }
-$("#ocr-enabled").addEventListener("change", updateOcrTip);
+
+/* 折叠随开关：重排序 / OCR / 自定义本体关闭时整块字段不展示，
+   表单密度跟随实际启用的功能，而不是摆着一屏永远用不到的配置 */
+function syncToggleFields() {
+  const rrOn = $("#rr-enabled").checked;
+  $("#rr-fields").style.display = rrOn ? "" : "none";
+  $("#rr-note").style.display = rrOn ? "" : "none";
+  const ocrOn = $("#ocr-enabled").checked;
+  $("#ocr-fields").style.display = ocrOn ? "" : "none";
+  $("#ocr-note").style.display = ocrOn ? "" : "none";
+  const ontoOn = $("#onto-enabled").checked;
+  $("#onto-fields").style.display = ontoOn ? "" : "none";
+  $("#onto-note").style.display = ontoOn ? "" : "none";
+}
+$("#rr-enabled").addEventListener("change", syncToggleFields);
+$("#ocr-enabled").addEventListener("change", () => { syncToggleFields(); updateOcrTip(); });
+$("#onto-enabled").addEventListener("change", syncToggleFields);
+
 $("#ocr-max-pages").addEventListener("input", updateOcrTip);
 
 async function loadOcrTip() {
@@ -1106,12 +1736,21 @@ async function loadOcrTip() {
 }
 
 async function saveSettings(showToast = true) {
+  const autoTokens = $("#cfg-max-tokens-auto").checked;
   const body = {
     llm: {
       provider: $("#llm-provider").value,
       base_url: $("#llm-base-url").value.trim(),
       api_key: $("#llm-api-key").value,
       model: $("#llm-model").value.trim(),
+      // 自动模式存 0 + auto=true：后端按 context_length / max_output_tokens 推导
+      max_tokens: autoTokens ? 0 : clampInt($("#cfg-max-tokens").value, 0, 262144, 4096),
+      max_tokens_auto: autoTokens,
+      max_continuations: clampInt($("#cfg-max-cont").value, 0, 10, 4),
+      context_length: clampInt($("#llm-context-length").value, 0, 20000000, 0),
+      max_output_tokens: clampInt($("#llm-max-output").value, 0, 1000000, 0),
+      reasoning_level: $("#cfg-reasoning-level").value,
+      reasoning_protocol: $("#cfg-reasoning-protocol").value,
     },
     embedding: {
       provider: $("#emb-provider").value,
@@ -1149,6 +1788,7 @@ async function saveSettings(showToast = true) {
       mode: $("#cfg-mode").value,
       top_k: parseInt($("#cfg-topk").value) || 6,
       graph_hops: parseInt($("#cfg-hops").value) || 2,
+      use_native_context: $("#cfg-native-context").checked,
     },
   };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(body) });
@@ -1173,9 +1813,24 @@ $("#debug-run").addEventListener("click", runDebug);
 $("#debug-query").addEventListener("keydown", (e) => {
   if (e.key === "Enter") runDebug();
 });
-/* ESC：关闭最上层的调试弹窗 / 实体面板 */
+
+/* 本体（Ontology）教程弹窗 */
+$("#onto-help").addEventListener("click", () => {
+  $("#onto-help-modal").classList.add("show");
+});
+$("#onto-help-close").addEventListener("click", () => $("#onto-help-modal").classList.remove("show"));
+$("#onto-help-modal").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) $("#onto-help-modal").classList.remove("show");
+});
+
+/* ESC：关闭最上层的弹窗（教程 → 调试）/ 实体面板 */
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
+  const helpModal = $("#onto-help-modal");
+  if (helpModal.classList.contains("show")) {
+    helpModal.classList.remove("show");
+    return;
+  }
   const modal = $("#debug-modal");
   if (modal.classList.contains("show")) {
     modal.classList.remove("show");
@@ -1239,11 +1894,13 @@ async function runDebug() {
 /* ================= 状态栏 ================= */
 async function loadKbStatus() {
   try {
-    const kbq = currentKbId != null ? "?kb_id=" + currentKbId : "";
+    const kbId = currentKbId;
+    const kbq = kbId != null ? "?kb_id=" + kbId : "";
     const docs = await api("/api/documents" + kbq);
     const stats = await api("/api/graph/stats" + kbq);
+    if (kbId !== currentKbId) return;  // 期间切换了知识库，旧统计不再写入状态栏
     const ready = docs.filter((d) => d.status === "done").length;
-    $("#kb-status").textContent = `知识库「${kbNameOf(currentKbId)}」：${ready}/${docs.length} 份文档就绪 · 图谱 ${stats.entities} 实体/${stats.relations} 关系` +
+    $("#kb-status").textContent = `知识库「${kbNameOf(kbId)}」：${ready}/${docs.length} 份文档就绪 · 图谱 ${stats.entities} 实体/${stats.relations} 关系` +
       (stats.notes ? ` · ${stats.notes} 篇笔记/${stats.links} 条双链` : "");
   } catch (e) {}
 }
@@ -1267,6 +1924,12 @@ $("#chat-input").addEventListener("input", function () {
     toast("加载知识库失败：" + e.message, false);
   }
   loadKbStatus();
+  // 恢复上次打开的会话：页面刷新 / 预览面板重建后内存状态会全部丢失，
+  // 但问答消息在后端已落库，持久化了 chat_id 就能把记录取回来。
+  const savedChatId = parseInt(localStorage.getItem(CHAT_ID_KEY) || "", 10);
+  if (Number.isFinite(savedChatId) && savedChatId > 0) await restoreLastChat(savedChatId);
+  // 页面重建时后台可能仍在生成：轮询到完整回答出现为止
+  if (currentChatId != null && lastBotIncomplete()) ensureChatFresh();
   // 会话列表 / OCR 提示不是首屏必需内容，延到主线程空闲再取，
   // 避免启动阶段与首帧渲染挤在一起形成长任务
   const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 120));

@@ -4,12 +4,15 @@ cd /d "%~dp0"
 
 REM ============================================================
 REM  RAG Graph QA launcher (Windows)
-REM    start.bat                        main service (port 8000)
+REM    start.bat                        main service (port 8730)
 REM    start.bat --port 8010            main service on a custom port
 REM    start.bat --mock                 main + mock model service
 REM    start.bat --mock --port 8010     options can be combined
 REM    start.bat --mock-only            mock model service only
 REM    start.bat --help                 show usage
+REM
+REM    The browser opens the homepage automatically once the main
+REM    service is ready (any mode except --mock-only).
 REM ============================================================
 
 set "MODE=main"
@@ -60,7 +63,7 @@ goto parse_args
 
 :args_done
 REM Environment variables still work as defaults; CLI arguments take precedence.
-if not defined PORT set "PORT=8000"
+if not defined PORT set "PORT=8730"
 if not defined MOCK_PORT set "MOCK_PORT=9999"
 if defined ARG_PORT set "PORT=%ARG_PORT%"
 if defined ARG_MOCK_PORT set "MOCK_PORT=%ARG_MOCK_PORT%"
@@ -91,9 +94,18 @@ if errorlevel 1 (
   goto fail
 )
 
-REM ---- locate a usable Python ----
+REM ---- prefer .venv created by install.bat, otherwise locate a usable Python ----
 set "PY="
-where python >nul 2>nul && set "PY=python"
+set "IS_VENV="
+set "VENV_PY=%~dp0.venv\Scripts\python.exe"
+if exist "%VENV_PY%" (
+  set "PY="%VENV_PY%""
+  set "IS_VENV=1"
+  echo [*] Using virtual environment: "%~dp0.venv"
+)
+if not defined PY (
+  where python >nul 2>nul && set "PY=python"
+)
 if not defined PY (
   where py >nul 2>nul && set "PY=py"
 )
@@ -104,11 +116,34 @@ if not defined PY (
 )
 
 REM ---- dependency check ----
-%PY% -c "import fastapi" >nul 2>nul
-if errorlevel 1 (
-  echo [*] First run: installing dependencies, this may take a few minutes...
-  %PY% -m pip install -r backend\requirements.txt
-  if errorlevel 1 goto fail
+if defined IS_VENV (
+  REM Check every requirement and name the missing package instead of
+  REM silently installing (the venv is managed by install.bat).
+  set "MISSING="
+  call :need_dep fastapi fastapi
+  call :need_dep uvicorn uvicorn
+  call :need_dep httpx httpx
+  call :need_dep multipart python-multipart
+  call :need_dep pypdf pypdf
+  call :need_dep docx python-docx
+  call :need_dep fitz pymupdf
+  call :need_dep PIL pillow
+  call :need_dep networkx networkx
+  call :need_dep numpy numpy
+  if defined MISSING (
+    echo.
+    echo [x] The virtual environment ".venv" is incomplete.
+    echo     Run install.bat to install the packages listed above, then start again.
+    echo     Or delete the ".venv" folder to fall back to the system Python.
+    goto fail
+  )
+) else (
+  %PY% -c "import fastapi" >nul 2>nul
+  if errorlevel 1 (
+    echo [*] First run: installing dependencies, this may take a few minutes...
+    %PY% -m pip install -r backend\requirements.txt
+    if errorlevel 1 goto fail
+  )
 )
 
 if /I "%MODE%"=="mock-only" call :check_mock_port
@@ -130,6 +165,10 @@ if /I "%MODE%"=="mock" (
   echo.
 )
 
+REM ---- auto-open the browser once the main service answers ----
+REM Background poller (up to 5 minutes); silently gives up if the service never comes up.
+start "" /min powershell -NoProfile -WindowStyle Hidden -Command "for($i=0;$i -lt 300;$i++){try{$r=Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:%PORT%/' -TimeoutSec 2;if($r.StatusCode -ge 200 -and $r.StatusCode -lt 500){Start-Process 'http://127.0.0.1:%PORT%/';exit}}catch{Start-Sleep 1}}"
+echo [*] Browser will open automatically when ready: http://127.0.0.1:%PORT%
 echo [*] Main service: http://127.0.0.1:%PORT%
 echo     Press Ctrl+C to stop
 echo.
@@ -152,9 +191,18 @@ netstat -ano | findstr /C:":%~1 " | findstr /C:"LISTENING" >nul 2>nul
 if errorlevel 1 exit /b 0
 exit /b 1
 
+:need_dep
+REM %~1 = import name, %~2 = pip package name
+%PY% -c "import %~1" >nul 2>nul
+if errorlevel 1 (
+  echo [x] Missing dependency: %~2
+  set "MISSING=1"
+)
+exit /b 0
+
 :usage
 echo Usage:
-echo   start.bat                        start main service on port 8000
+echo   start.bat                        start main service on port 8730
 echo   start.bat --port 8010            start main service on a custom port
 echo   start.bat -p 8010                same as --port
 echo   start.bat --mock                 start main service + mock model service
@@ -164,7 +212,7 @@ echo   start.bat --mock-port 9998       custom mock service port
 echo   start.bat --help                 show this help
 echo.
 echo Environment variables (CLI arguments take precedence):
-echo   PORT        main service port, default 8000
+echo   PORT        main service port, default 8730
 echo   MOCK_PORT   mock service port, default 9999
 goto done
 

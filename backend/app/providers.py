@@ -79,6 +79,439 @@ def _headers(key: str) -> dict:
 
 # ---------------- LLM ----------------
 
+# 推理模型（Qwen3 / DeepSeek-R1 / 本地 GGUF 等）把思考过程放在
+# reasoning_content / reasoning / thinking 字段，正文才在 content；
+# 另一些实现把 <think>...</think> 直接塞进 content。只认 content 时，
+# 思考耗尽 max_tokens 就会表现为「引用正常、耗时很久、回答全空」。
+_REASONING_KEYS = ("reasoning_content", "reasoning", "thinking", "thought")
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+
+
+def _split_delta(choice: dict) -> tuple[str, str]:
+    """从 OpenAI 兼容分块中拆出 (正文, 推理内容)。"""
+    d = choice.get("delta") or choice.get("message") or {}
+    content = d.get("content") or ""
+    if isinstance(content, list):
+        content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    elif not isinstance(content, str):
+        content = str(content)
+    reasoning = ""
+    for k in _REASONING_KEYS:
+        v = d.get(k)
+        if v:
+            reasoning = v if isinstance(v, str) else str(v)
+            break
+    return content, reasoning
+
+
+class _ThinkFilter:
+    """流式剥离 <think>...</think> 思考段；开闭标签可能跨多个分块到达。"""
+
+    def __init__(self):
+        self.buf = ""
+        self.in_think = False
+        self.skipped = 0
+
+    @staticmethod
+    def _partial_tail(s: str, token: str) -> int:
+        for k in range(min(len(token) - 1, len(s)), 0, -1):
+            if s.endswith(token[:k]):
+                return k
+        return 0
+
+    def feed(self, piece: str) -> str:
+        if not piece:
+            return ""
+        self.buf += piece
+        out = []
+        while self.buf:
+            low = self.buf.lower()
+            token = _THINK_CLOSE if self.in_think else _THINK_OPEN
+            idx = low.find(token)
+            if idx >= 0:
+                if self.in_think:
+                    self.skipped += idx + len(token)
+                    self.buf = self.buf[idx + len(token):]
+                    self.in_think = False
+                else:
+                    out.append(self.buf[:idx])
+                    self.buf = self.buf[idx + len(token):]
+                    self.in_think = True
+                continue
+            keep = self._partial_tail(low, token)
+            if keep:
+                if not self.in_think:
+                    out.append(self.buf[:-keep])
+                self.buf = self.buf[-keep:]
+            else:
+                if self.in_think:
+                    self.skipped += len(self.buf)
+                else:
+                    out.append(self.buf)
+                self.buf = ""
+            break
+        return "".join(out)
+
+    def finish(self) -> str:
+        if self.in_think:
+            self.skipped += len(self.buf)
+            self.buf = ""
+            return ""
+        tail, self.buf = self.buf, ""
+        return tail
+
+
+def _empty_output_hint(reasoning_chars: int, finish_reason: str) -> str:
+    """流里一个正文字符都没有时，给出可操作的诊断，而不是让用户去猜模型配置。"""
+    if finish_reason == "length":
+        why = "生成长度上限（max_tokens）已被耗尽，自动续写也没有产出正文"
+    elif reasoning_chars:
+        why = "模型只返回了思考过程，没有生成最终正文"
+    else:
+        why = "模型返回了空的流式响应"
+    return (
+        f"（未收到回答正文：{why}。\n"
+        "常见原因：提示词上下文超出模型窗口，或服务端拒绝了生成请求。\n"
+        "建议：在「模型设置」调大「最大生成 token 数 / 自动续写轮数」，或调小引用条数后重试。）"
+    )
+
+
+def _as_int(v) -> int:
+    """把各家五花八门的数值字段（int / float / "8192"）统一成非负 int。"""
+    if isinstance(v, bool):
+        return 0
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        try:
+            n = int(float(v))
+        except (TypeError, ValueError):
+            return 0
+    return n if n > 0 else 0
+
+
+# ---------------- 模型能力探测（原生上下文参数） ----------------
+#
+# 各家 /models 的能力字段口径完全不同：
+#   OpenRouter → top_provider.context_length / max_completion_tokens
+#   vLLM       → max_model_len
+#   LM Studio  → max_context_length / max_completion_tokens
+#   Gemini     → input_token_limit / output_token_limit（走 OpenAI 兼容层时通常什么都不给）
+#   llama.cpp  → meta.n_ctx_train
+# 统一归一化成 context_length / max_output_tokens，供「按原生上下文窗口」调整生成
+# 长度与检索规模；拿不到就退回模型名推测，再拿不到就当未知（保持旧行为）。
+_CTX_KEYS = (
+    "context_length", "context_window", "context_tokens", "max_context_length",
+    "max_context_tokens", "max_model_len", "max_input_tokens", "input_token_limit",
+    "n_ctx", "num_ctx", "n_ctx_train",
+)
+_OUT_KEYS = (
+    "max_output_tokens", "max_completion_tokens", "output_token_limit",
+    "max_output_len", "max_tokens",
+)
+_NESTED_KEYS = ("top_provider", "limits", "capabilities", "meta", "details", "config", "model_info")
+
+# 只收录区间非常确定的家族，命中不了就当未知——宁可不猜，也不要给出误导性的窗口值。
+# 「推测值」在界面上会标注，用户可以手改。
+_KNOWN_CONTEXT = (
+    (("gemini-1.5", "gemini-2", "gemini-3", "gemini-exp"), 1_000_000),
+    (("llama-4", "llama4"), 1_000_000),
+    (("claude",), 200_000),
+    (("gpt-4.1",), 1_000_000),
+    (("gpt-4o", "gpt-4-turbo", "o1", "o3", "o4", "gpt-5"), 128_000),
+    (("deepseek",), 128_000),
+    (("qwen", "qwq"), 128_000),
+)
+
+
+def known_context_length(model_id: str) -> int:
+    m = (model_id or "").strip().lower()
+    for keys, ctx in _KNOWN_CONTEXT:
+        if any(k in m for k in keys):
+            return ctx
+    return 0
+
+
+def _pick_int(d: dict, keys) -> int:
+    for k in keys:
+        if k in d:
+            n = _as_int(d.get(k))
+            if n:
+                return n
+    return 0
+
+
+def normalize_model_entry(item) -> dict:
+    """把 /models 里的单条记录归一化成 {id, context_length, max_output_tokens, ...}。"""
+    if isinstance(item, str):
+        item = {"id": item}
+    if not isinstance(item, dict):
+        return {}
+    model_id = str(item.get("id") or item.get("model") or item.get("name") or "").strip()
+    if not model_id:
+        return {}
+    ctx = _pick_int(item, _CTX_KEYS)
+    out = _pick_int(item, _OUT_KEYS)
+    for key in _NESTED_KEYS:
+        sub = item.get(key)
+        if isinstance(sub, dict):
+            ctx = ctx or _pick_int(sub, _CTX_KEYS)
+            out = out or _pick_int(sub, _OUT_KEYS)
+            inner = sub.get("context")
+            if not ctx and isinstance(inner, dict):
+                ctx = _as_int(inner.get("length") or inner.get("max") or inner.get("max_length"))
+    source = "api" if ctx else ""
+    if not ctx:
+        ctx = known_context_length(model_id)
+        source = "hint" if ctx else ""
+    return {
+        "id": model_id,
+        "context_length": ctx,
+        "max_output_tokens": out,
+        "context_source": source,          # api=接口返回 / hint=按模型名推测 / ""=未知
+        "owned_by": str(item.get("owned_by") or item.get("publisher") or "")[:60],
+    }
+
+
+async def _fill_ollama_context(base_url: str, models: list) -> None:
+    """Ollama 的 /v1/models 只有 id：补一次原生 /api/show 拿上下文长度。
+
+    整体 6 秒封顶，拿不到就放弃（只是可选的增强信息，不能让探测本身变慢或失败）。
+    """
+    root = base_url.rstrip("/")
+    if root.endswith("/v1"):
+        root = root[:-3]
+    targets = [m for m in models if not m["context_length"]][:20]
+    if not targets:
+        return
+    client = shared_http_client()
+
+    async def one(m):
+        try:
+            r = await client.post(f"{root}/api/show", json={"model": m["id"]},
+                                  timeout=httpx.Timeout(5.0, connect=3.0))
+            if r.status_code != 200:
+                return
+            info = (r.json() or {}).get("model_info") or {}
+            ctx = _pick_int({k.split(".")[-1]: v for k, v in info.items()}, _CTX_KEYS)
+            if ctx:
+                m["context_length"] = ctx
+                m["context_source"] = "api"
+        except Exception:
+            return
+
+    try:
+        await asyncio.wait_for(asyncio.gather(*(one(m) for m in targets)), timeout=6)
+    except Exception:   # 超时/网络异常都只是「没拿到上下文档位」，不影响探测结果
+        return
+
+
+async def list_models(section: str = "llm") -> dict:
+    """探测 /models：把可选的模型与各自的原生上下文窗口/输出上限返回给前端。
+
+    Key 与 Base URL 复用已保存的配置（前端先保存再探测），这样打码后的 Key
+    不需要在浏览器里还原成明文。
+    """
+    conf = _conf(section)
+    url = f"{conf['base_url']}/models"
+    try:
+        r = await shared_http_client().get(
+            url, headers=_headers(conf["api_key"]), timeout=httpx.Timeout(20.0, connect=10.0)
+        )
+    except httpx.HTTPError as e:
+        raise ProviderError(f"拉取模型列表网络错误：{e}") from e
+    if r.status_code != 200:
+        raise ProviderError(f"拉取模型列表 HTTP {r.status_code}：{r.text[:200]}")
+    try:
+        data = r.json()
+    except Exception as e:
+        raise ProviderError(f"模型列表返回非 JSON：{r.text[:200]}") from e
+    if isinstance(data, dict):
+        raw = data.get("data") or data.get("models") or []
+    else:
+        raw = data
+    if not isinstance(raw, list):
+        raw = []
+    seen, models = set(), []
+    for item in raw:
+        m = normalize_model_entry(item)
+        if not m or m["id"] in seen:
+            continue
+        seen.add(m["id"])
+        models.append(m)
+    if models and all(not m["context_length"] for m in models):
+        await _fill_ollama_context(conf["base_url"], models)
+    if not models:
+        raise ProviderError("接口没有返回任何模型：确认 Base URL 指向 OpenAI 兼容服务的 /v1，或手动填写模型名")
+    return {"ok": True, "models": models, "count": len(models)}
+
+
+# ---------------- 思考深度（reasoning effort / thinking budget） ----------------
+#
+# 同一件事各家用不同参数表达，写错不是「效果差一点」而是 400：
+#   OpenAI o系列 / gpt-5、Gemini OpenAI 兼容层 → reasoning_effort
+#   OpenRouter → reasoning: {effort} / {enabled:false}
+#   Qwen3（含硅基流动） → enable_thinking + thinking_budget
+#   Anthropic 兼容层 → thinking: {type, budget_tokens}（且必须 < max_tokens）
+# 默认「不干预」：不发任何字段，保证换成陌生服务商也不会因未知参数被拒。
+_REASONING_LEVELS = ("off", "minimal", "low", "medium", "high")
+_THINKING_BUDGET = {"minimal": 1024, "low": 2048, "medium": 6144, "high": 16384}
+_PROTOCOLS = ("auto", "effort", "openrouter", "qwen", "thinking", "none")
+# 请求侧的思考参数名（与上面响应侧的 _REASONING_KEYS 是两回事，勿混用）
+_REASONING_PAYLOAD_KEYS = (
+    "reasoning_effort", "reasoning", "thinking", "enable_thinking", "thinking_budget",
+)
+
+
+def _is_native_openai_reasoning_model(model: str) -> bool:
+    """o1/o3/o4/gpt-5 系列：只接受 max_completion_tokens，且不支持自定义 temperature。"""
+    return bool(re.match(r"^(o[1-9](?:\b|[-.])|gpt-5)", (model or "").strip().lower()))
+
+
+def _max_tokens_field(model: str) -> str:
+    return "max_completion_tokens" if _is_native_openai_reasoning_model(model) else "max_tokens"
+
+
+def reasoning_protocol(conf: dict) -> str:
+    """决定用哪族参数表达「思考深度」；客户端显式指定优先，其次按服务商/模型识别。"""
+    extra = conf.get("extra") or {}
+    explicit = str(extra.get("reasoning_protocol") or "auto").strip().lower()
+    if explicit in _PROTOCOLS and explicit != "auto":
+        return explicit
+    model = (conf.get("model") or "").strip().lower()
+    base = (conf.get("base_url") or "").lower()
+    if "openrouter" in base:
+        return "openrouter"
+    if "dashscope" in base or "aliyuncs" in base or "volces" in base:
+        return "qwen"
+    if "anthropic" in base:
+        return "thinking"
+    if "generativelanguage" in base or "googleapis" in base:
+        return "effort"                       # Gemini 的 OpenAI 兼容层
+    if _is_native_openai_reasoning_model(model) or model.startswith("gemini"):
+        return "effort"
+    if model.startswith(("qwen3", "qwen-3", "qwq")):
+        return "qwen"
+    return "none"
+
+
+def reasoning_params(conf: dict, level: str) -> dict:
+    """把「思考深度」翻译成当前服务商认识的参数；无法表达时返回 {}（不发字段）。"""
+    level = (level or "").strip().lower()
+    if level not in _REASONING_LEVELS:
+        return {}
+    proto = reasoning_protocol(conf)
+    model = (conf.get("model") or "").strip().lower()
+    if proto == "none":
+        return {}
+    if proto == "openrouter":
+        if level == "off":
+            return {"reasoning": {"enabled": False}}
+        return {"reasoning": {"effort": "low" if level == "minimal" else level}}
+    if proto == "qwen":
+        if level == "off":
+            return {"enable_thinking": False}
+        return {"enable_thinking": True, "thinking_budget": _THINKING_BUDGET[level]}
+    if proto == "thinking":
+        if level == "off":
+            return {"thinking": {"type": "disabled"}}
+        return {"thinking": {"type": "enabled", "budget_tokens": _THINKING_BUDGET[level]}}
+    # effort：o 系列不支持 minimal（只有 gpt-5 认），其余一律降级成 low
+    if level == "off":
+        return {"reasoning_effort": "minimal"} if model.startswith("gpt-5") else {}
+    return {"reasoning_effort": "low" if level == "minimal" else level}
+
+
+def _strip_reasoning(payload: dict) -> dict:
+    return {k: v for k, v in payload.items() if k not in _REASONING_PAYLOAD_KEYS}
+
+
+def _has_reasoning(payload: dict) -> bool:
+    return any(k in payload for k in _REASONING_PAYLOAD_KEYS)
+
+
+def context_window_tokens(llm_cfg: dict) -> int:
+    """当前对话模型的原生上下文窗口（tokens）；0 表示未知。"""
+    return _as_int((llm_cfg or {}).get("context_length"))
+
+
+def context_budget_chars(cfg: dict, *, web: bool = False) -> int:
+    """参考资料字符预算：按模型原生上下文窗口换算，而不是永远只给 6000 字。
+
+    估算口径与 estimate_tokens 一致（中文 ≈1 token/字）：留出约一半窗口给系统
+    提示、对话历史与回答，其余给参考资料。窗口未知时保持历史默认值，
+    避免本地小模型被塞爆。
+    """
+    legacy = 9000 if web else 6000
+    window = context_window_tokens((cfg or {}).get("llm") or {})
+    if window <= 0:
+        return legacy
+    return int(min(max(int(window * 0.45), legacy), 400000))
+
+
+def _derive_max_tokens(extra: dict) -> int:
+    """按 API 原生能力推导单次生成长度。
+
+    优先用服务商报告的输出上限；否则取上下文窗口的 1/4（留够输入与推理余量），
+    夹在 [2048, 65536]：1M 窗口的模型不必再被 4096 卡住，8K 小模型也不会被
+    一个巨大的 max_tokens 直接拒绝。
+    """
+    native = _as_int((extra or {}).get("max_output_tokens"))
+    if native:
+        return int(min(native, 131072))
+    ctx = _as_int((extra or {}).get("context_length"))
+    if ctx <= 0:
+        return 4096
+    return int(min(max(int(ctx * 0.25), 2048), 65536))
+
+
+def _default_max_tokens(conf: dict) -> int:
+    """单次请求的生成上限。
+
+    - 显式配置了正数：按用户设定（上限放宽到 262144，配合大窗口模型）
+    - 配置 0：**不限制**，请求里不带字段，由服务端决定（文档中约定的语义）
+    - max_tokens_auto=true 且未填数值：按 API 原生上下文窗口/输出上限自动推导
+    """
+    extra = conf.get("extra") or {}
+    raw = extra.get("max_tokens", None)
+    auto = bool(extra.get("max_tokens_auto"))
+    if raw is None:
+        return _derive_max_tokens(extra) if auto else 4096
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        return 4096
+    if not (0 <= v <= 262144):
+        return 4096
+    if v == 0 and auto:
+        return _derive_max_tokens(extra)   # 「自动」模式下 0 代表按原生窗口推导
+    return v
+
+
+def _max_continuations(conf: dict) -> int:
+    """截断后自动续写的轮数：0 关闭，默认 4。"""
+    try:
+        v = int((conf.get("extra") or {}).get("max_continuations"))
+    except (TypeError, ValueError):
+        v = 4
+    return max(0, min(v, 10))
+
+
+def _merge_usage(acc: dict | None, u: dict | None) -> dict | None:
+    """多轮续写的用量累加（每轮 prompt 都会重新计费，如实相加）。"""
+    if not u:
+        return acc
+    if not acc:
+        return dict(u)
+    out = dict(acc)
+    for k in ("prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens"):
+        out[k] = int(acc.get(k) or 0) + int(u.get(k) or 0)
+    # 任一轮是估算值，合计就只能算估算：AND 会把估算轮伪装成精确值
+    out["estimated"] = bool(acc.get("estimated")) or bool(u.get("estimated"))
+    return out
+
+
 def estimate_tokens(text: str) -> int:
     """粗略估算 token 数：CJK 字符 ≈1 token/字，其余 ≈1/4 token/字符。
 
@@ -107,45 +540,78 @@ def _norm_usage(u) -> dict | None:
     if p is None and c is None:
         return None
     p, c = int(p or 0), int(c or 0)
+    details = u.get("completion_tokens_details")
+    rt = details.get("reasoning_tokens") if isinstance(details, dict) else 0
     return {
         "prompt_tokens": p,
         "completion_tokens": c,
         "total_tokens": int(u.get("total_tokens") or (p + c)),
+        "reasoning_tokens": int(rt or 0),
         "estimated": False,
     }
 
 
-async def llm_chat(messages, stream=False, temperature=None, max_tokens=2048, section="llm",
-                   return_usage=False):
+async def llm_chat(messages, stream=False, temperature=None, max_tokens=None, section="llm",
+                   return_usage=False, reasoning=None):
     """调用 chat/completions。
 
     stream=False：返回完整文本；return_usage=True 时返回 (文本, usage)。
     stream=True：返回异步迭代器，逐项 yield (文本增量, usage)；usage 仅在
     上游携带用量的分块出现（多为最后一个分块），其余为 None。
+    max_tokens 未显式传入时取 llm.max_tokens 配置：为 0 时不传字段（服务端决定），
+    「自动」模式下按 API 原生上下文窗口推导。
+    reasoning：思考深度覆盖值（off/minimal/low/medium/high）；None 表示用设置里的
+    llm.reasoning_level，传 "off" 可让结构化抽取类调用跳过思考。
     """
     conf = _conf(section)
+    if max_tokens is None:
+        max_tokens = _default_max_tokens(conf)
     temperature = 0.3 if temperature is None else temperature
+    extra = conf.get("extra") or {}
+    level = extra.get("reasoning_level") if reasoning is None else reasoning
+    rparams = reasoning_params(conf, level or "")
     payload = {
         "model": conf["model"],
         "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
         "stream": stream,
     }
+    # o1/o3/o4/gpt-5 只接受默认 temperature，传 0.3 会直接 400
+    if not _is_native_openai_reasoning_model(conf["model"]):
+        payload["temperature"] = temperature
+    # Anthropic 风格 thinking 要求 budget_tokens < max_tokens，否则直接报错
+    budget = _as_int((rparams.get("thinking") or {}).get("budget_tokens"))
+    if budget and (not max_tokens or max_tokens <= budget):
+        max_tokens = budget + 2048
+    # max_tokens<=0 表示不限制：不传该字段，交给服务端（部分本地服务会一直生成到上下文用满）
+    if max_tokens and max_tokens > 0:
+        payload[_max_tokens_field(conf["model"])] = max_tokens
+    payload.update(rparams)
     url = f"{conf['base_url']}/chat/completions"
     key = conf["api_key"]
     try:
         if stream:
-            return _stream_sse(url, key, payload)
+            return _stream_sse(url, key, payload, _max_continuations(conf))
         client = shared_http_client()
         r = await client.post(url, headers=_headers(key), json=payload, timeout=TIMEOUT)
+        if r.status_code == 400 and _has_reasoning(payload):
+            # 部分服务商对未知参数零容忍：去掉思考参数重试一次，
+            # 宁可这次不调思考深度，也不要整轮问答失败。
+            r = await client.post(url, headers=_headers(key), json=_strip_reasoning(payload),
+                                  timeout=TIMEOUT)
         if r.status_code != 200:
             raise ProviderError(f"LLM HTTP {r.status_code}: {r.text[:300]}")
         data = r.json()
         choices = data.get("choices") or []
         if not choices:
             raise ProviderError(f"LLM 返回异常（无 choices）：{str(data)[:200]}")
-        text = (choices[0].get("message") or {}).get("content") or ""
+        content, reasoning_text = _split_delta(choices[0])
+        think = _ThinkFilter()
+        text = think.feed(content) + think.finish()
+        if not text.strip() and (reasoning_text or think.skipped):
+            raise ProviderError(
+                "LLM 只返回了思考过程、未生成正文（已尝试续写）："
+                "请在「模型设置」调大「最大生成 token 数」或「自动续写轮数」，或调小引用条数"
+            )
         usage = _norm_usage(data.get("usage"))
         if usage is None:
             p, c = estimate_messages_tokens(messages), estimate_tokens(text)
@@ -156,47 +622,165 @@ async def llm_chat(messages, stream=False, temperature=None, max_tokens=2048, se
         raise ProviderError(f"LLM 网络错误：{e}") from e
 
 
-async def _stream_sse(url, key, payload):
+_CONTINUE_PROMPT = (
+    "继续。请紧接着上一次中断的地方往下写正文，不要重复已写过的内容，"
+    "不要重新开头，也不要再输出思考过程。"
+)
+_NO_BODY_PROMPT = (
+    "请直接输出最终回答正文：从第一句结论开始写，不要再输出思考过程、"
+    "分析步骤或自我确认。"
+)
+
+
+async def _stream_sse(url, key, payload, max_continuations: int = 4):
     """SSE 流式解析，逐段 yield (文本增量, usage)。
 
-    usage 只在上游携带时出现（OpenAI 风格可能是最后一个仅含 usage 的空 choices 分块），
-    消费方拿不到时自行按字符估算。
+    兼容推理模型：reasoning_content / reasoning / thinking 字段以及 content 里的
+    <think>...</think> 段都不当作回答正文输出，但会统计长度。
+
+    **长度不再有硬上限**：上游返回 finish_reason=length（预算耗尽）时，把已生成内容
+    作为 assistant 历史追加一条「继续」指令重新请求，最多 max_continuations 轮。
+    推理模型把预算全烧在思考链上时，也会在下一轮拿到新的预算继续产出正文。
+    多轮 usage 累加后随分块下发。
     """
+    emitted = False
+    reasoning_chars = 0
+    finish_reason = ""
+    content_parts = []
+    total_usage = None
+    messages = list(payload.get("messages") or [])
+    rounds_left = max(0, int(max_continuations or 0))
+    attempt = 0
+    think = _ThinkFilter()
     try:
         client = shared_http_client()
-        async with client.stream("POST", url, headers=_headers(key), json=payload,
-                                 timeout=TIMEOUT) as r:
-            if r.status_code != 200:
-                body = await r.aread()
-                raise ProviderError(f"LLM HTTP {r.status_code}: {body.decode('utf-8', 'ignore')[:300]}")
-            async for line in r.aiter_lines():
-                if not line or not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
+        while True:
+            body = dict(payload)
+            body["messages"] = messages
+            # 每轮都是新请求，思考段状态必须重置，否则上一轮没闭合的 <think> 会吞掉本轮正文
+            think = _ThinkFilter()
+            round_text = []
+            round_usage = None  # 本轮最后一个 usage 快照（累计口径）
+            finish_reason = ""
+            failure = None
+            try:
+                # 最多两次：思考参数被服务商拒绝（400）时，去掉它们再试一次，
+                # 避免用户的「思考深度」设置把整轮问答打成失败。
+                for try_idx in range(2):
+                    async with client.stream("POST", url, headers=_headers(key), json=body,
+                                             timeout=TIMEOUT) as r:
+                        if r.status_code == 400 and try_idx == 0 and _has_reasoning(body):
+                            await r.aread()
+                            body = _strip_reasoning(body)
+                            continue
+                        if r.status_code != 200:
+                            error_body = await r.aread()
+                            raise ProviderError(
+                                f"LLM HTTP {r.status_code}: "
+                                f"{error_body.decode('utf-8', 'ignore')[:300]}"
+                            )
+                        async for line in r.aiter_lines():
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == "[DONE]":
+                                break
+                            try:
+                                obj = json.loads(data)
+                            except Exception:
+                                continue
+                            piece = ""
+                            out_usage = None
+                            choices = obj.get("choices") or []
+                            if choices:
+                                ch = choices[0]
+                                content, reasoning = _split_delta(ch)
+                                if reasoning:
+                                    reasoning_chars += len(reasoning)
+                                if content:
+                                    piece = think.feed(content)
+                                    if piece:
+                                        round_text.append(piece)
+                                if ch.get("finish_reason"):
+                                    finish_reason = ch["finish_reason"]
+                            if piece.strip():
+                                emitted = True
+                            if obj.get("usage") is not None:
+                                u = _norm_usage(obj.get("usage"))
+                                if u:
+                                    # 部分服务商（实测 SiliconFlow）每个分块都携带 usage，
+                                    # 且是「截至当前的累计值」而非增量：逐块相加会把用量
+                                    # 放大几十倍（1 万 prompt 被算成 22 万，速率随之虚高
+                                    # 上千 tok/s）。同一轮内以最后一块快照为准；跨轮续写
+                                    # 是独立请求、prompt 重新计费，轮与轮之间才相加。
+                                    round_usage = u
+                                    out_usage = _merge_usage(total_usage, round_usage)
+                            if piece or out_usage:
+                                yield piece, out_usage
+                        tail = think.finish()
+                        reasoning_chars += think.skipped  # <think> 段也算思考，逐轮累计
+                        if tail:
+                            round_text.append(tail)
+                            emitted = True
+                            yield tail, None
                     break
-                try:
-                    obj = json.loads(data)
-                except Exception:
-                    continue
-                piece, usage = "", None
-                choices = obj.get("choices") or []
-                if choices:
-                    delta = choices[0].get("delta") or {}
-                    piece = delta.get("content") or ""
-                if obj.get("usage") is not None:
-                    usage = _norm_usage(obj.get("usage"))
-                if piece or usage:
-                    yield piece, usage
+            except ProviderError as e:
+                failure = e
+            except httpx.HTTPError as e:
+                failure = ProviderError(f"LLM 流式网络错误：{e}")
+
+            # 本轮（含中途失败的残缺轮）实际消耗 = 最后一个累计快照，并入总用量
+            total_usage = _merge_usage(total_usage, round_usage)
+            content_parts.extend(round_text)
+            if failure is not None:
+                # 续写轮失败（常见于追加历史后超出上下文窗口）不该毁掉已经流出的正文：
+                # 保住已有内容正常收尾，比整条回答变成「生成中断」更可用。
+                if content_parts:
+                    break
+                raise failure
+            truncated = finish_reason in ("length", "max_tokens")
+            has_body = bool("".join(content_parts).strip())
+            if attempt >= rounds_left or (not truncated and has_body):
+                break
+            # 既没正文也没有思考内容：再续写也是空响应
+            if not has_body and not reasoning_chars:
+                break
+            attempt += 1
+            messages = list(messages)
+            written = "".join(content_parts)
+            if written.strip():
+                echo = written if len(written) <= 6000 else "……" + written[-6000:]
+                messages.append({"role": "assistant", "content": echo})
+                messages.append({"role": "user", "content": _CONTINUE_PROMPT})
+            else:
+                messages.append({"role": "user", "content": _NO_BODY_PROMPT})
+
+        if not emitted:
+            hint = _empty_output_hint(reasoning_chars, finish_reason)
+            if reasoning_chars and attempt:
+                # 说明续写确实发生了，模型却始终停在思考阶段：给出针对性指引，
+                # 但不把思维链当回答倒给用户（那样只会得到一段自言自语）。
+                hint = (
+                    f"（未收到回答正文：模型连续 {attempt + 1} 轮都把生成预算用在了思考过程上，"
+                    "始终没有输出正文。\n"
+                    "可在「模型设置」继续调大「最大生成 token 数」，或把「自动续写轮数」加到上限；"
+                    "也可以直接追问「请直接给出结论」把模型拉回正文。）"
+                )
+            yield hint, None
     except httpx.HTTPError as e:
         raise ProviderError(f"LLM 流式网络错误：{e}") from e
 
 
 async def llm_json(messages, max_tokens=2048, section="llm", return_usage=False):
-    """调用 LLM 并解析 JSON 输出（容忍围栏/前后杂质）。return_usage=True 时返回 (对象, usage)。"""
+    """调用 LLM 并解析 JSON 输出（容忍围栏/前后杂质）。return_usage=True 时返回 (对象, usage)。
+
+    这类调用都是结构化抽取（实体/关系/别名）：固定关掉思考，否则推理模型会把
+    2048 的预算全烧在思考链上，返回空正文或不完整 JSON。服务商无法关闭时该参数
+    会被自动忽略。
+    """
     text, usage = await llm_chat(
         messages, stream=False, temperature=0.0, max_tokens=max_tokens,
-        section=section, return_usage=True,
+        section=section, return_usage=True, reasoning="off",
     )
     parsed = parse_json_loose(text)
     return (parsed, usage) if return_usage else parsed
@@ -318,12 +902,41 @@ def _ocr_prompt(model: str) -> str:
 # 坐标对 RAG 没有任何用处，还会污染分块与向量，按行剥掉版式前缀。
 _LAYOUT_PREFIX = re.compile(r"^\s*[a-zA-Z_]+ \[\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\]\s*")
 
+# PaddleOCR-VL 1.5 输出的是标签式版面格式：
+#   <PAGE><BLOCK>header[939, 567, 955, 631]<FORK>礼言
+#   <BLOCK>text[327, 210, 427, 844]<FORK>曲禮上第一
+# 旧正则只认「text [x, y, x, y]」这种带空格的行前缀，对标签式输出完全失配，
+# 导致 <BLOCK>/<FORK>/<PAGE>/<MERGE> 残留进分块文本，坐标噪音会污染向量与引用展示。
+# 坐标块剥离时保留块内正文；image 等无文字块剥完自然为空。
+_LAYOUT_BLOCK = re.compile(r"<BLOCK>\s*[a-zA-Z_]+\s*\[[^\]]*\]\s*(?:<FORK>\s*)?")
+_LAYOUT_TAG = re.compile(r"</?(?:PAGE|BLOCK|FORK|MERGE|DOC|LINE|REGION)\s*>")
+
+# OCR 复读幻觉：VLM 在空白页/噪点页上会退化成同一短单元的无限复读
+# （如 '.1.1.1.1…'、'麻麻麻…'）。这类文本动辄几百字，能通过 min_chars 检查，
+# 入库后还会被检索命中，必须在 OCR 后处理阶段剪掉或整页丢弃。
+# 单元之间允许空白/换行：扫描件竖排版面常被 OCR 输出成「正 正\n正 …」。
+# 阈值取 5 次连续重复：真实正文几乎不可能出现，噪点装饰行 5 次起步很常见。
+_REPEAT_UNIT = re.compile(r"(.{1,4}?)(?:\s*\1){4,}")
+
+# PaddleOCR-VL 对认不出的字形（印章、花押、烂版）会退化成 LaTeX 复读：
+# '$ \text{ふ} $ $ \text{ふ} $ …'。剥掉 \text{} 包装与 $ 定界符，
+# 剩下的短单元复读交给复读清洗收尾。
+_MATH_TEXT = re.compile(r"\\text\{([^{}]*)\}")
+_MATH_DELIM = re.compile(r"\$+")
+
 
 def _strip_layout_tags(text: str) -> str:
-    lines = (text or "").splitlines()
+    text = text or ""
+    # 标签式输出：正常正文不可能出现 <BLOCK>text[...]<FORK> 这类 XML 式标记，命中即剥
+    if _LAYOUT_BLOCK.search(text) or _LAYOUT_TAG.search(text):
+        text = _LAYOUT_BLOCK.sub(" ", text)
+        text = _LAYOUT_TAG.sub(" ", text)
+        # 标记剥掉后每行可能只剩缩进或空行（image 块剥完为空），逐行收尾
+        text = "\n".join(ln.strip() for ln in text.splitlines() if ln.strip())
+    lines = text.splitlines()
     # 至少两行符合版式前缀才认为是版面模型输出，避免误伤正文里的方括号数字
     if sum(1 for ln in lines if _LAYOUT_PREFIX.match(ln)) < 2:
-        return text
+        return text.strip()
     out = []
     for ln in lines:
         m = _LAYOUT_PREFIX.match(ln)
@@ -334,6 +947,36 @@ def _strip_layout_tags(text: str) -> str:
             continue
         out.append(ln)
     return "\n".join(out).strip()
+
+
+def strip_repeats(text: str) -> str:
+    """剪掉复读幻觉片段：同一短单元连续重复 ≥10 次的区段直接删除，其余内容保留。"""
+    return _REPEAT_UNIT.sub("", text or "")
+
+
+def is_degenerate_text(text: str, min_cover: float = 0.5) -> bool:
+    """判断文本是否为 OCR 复读幻觉：同一短单元连续重复 ≥10 次且覆盖过半。
+
+    纯复读页（'.1.1.1…'、'麻麻麻…'）返回 True；真实正文中不可能出现
+    同一 1~4 字单元连续重复十次还占全文一半以上，误伤率可忽略。
+    """
+    clean = re.sub(r"\s+", "", text or "")
+    if len(clean) < 20:
+        return False                       # 短文本交给上层 min_chars / 空值检查
+    m = _REPEAT_UNIT.search(clean)
+    if not m:
+        return False
+    return (m.end() - m.start()) >= len(clean) * min_cover
+
+
+def clean_ocr_text(text: str) -> str:
+    """OCR 后处理统一入口：剥版面标记 → 拆 LaTeX 幻觉 → 剪复读幻觉 → 收尾空白。"""
+    text = _strip_layout_tags(text)
+    if "\\text{" in text or "$" in text:
+        text = _MATH_TEXT.sub(r"\1", text)
+        text = _MATH_DELIM.sub(" ", text)
+    text = strip_repeats(text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
 def _img_mime(raw: bytes) -> str:
@@ -347,8 +990,12 @@ def _img_mime(raw: bytes) -> str:
 
 
 def _looks_like_ollama(base_url: str, section: dict) -> bool:
-    if (section.get("provider") or "") == "ollama_local":
+    prov = section.get("provider") or ""
+    if prov == "ollama_local":
         return True
+    # llama.cpp / LM Studio 只提供 OpenAI 兼容层，OCR 不能改走 Ollama 原生 /api/generate
+    if prov in ("llama_cpp", "lm_studio"):
+        return False
     return ":11434" in (base_url or "")
 
 
@@ -466,7 +1113,7 @@ async def ocr_image(image: bytes, max_tokens: int = 4096, retries: int = 2) -> s
 
     # 部分推理模型会把思考过程裹在 content 里，这里只去掉常见的 grounding 标记
     text = re.sub(r"<\|/?grounding\|>", "", text or "")
-    return _strip_layout_tags(text).strip()
+    return clean_ocr_text(text)
 
 
 # ---------------- 连通性测试 ----------------
@@ -576,10 +1223,13 @@ async def test_section(section: str) -> dict:
                 )
             return {"ok": True, "detail": detail}
         if section == "llm":
+            # 关掉思考：连通性测试只关心「能不能调通」，高思考深度会让 512 token
+            # 全被思考链吃掉，反而误判成失败
             text = await llm_chat(
                 [{"role": "user", "content": "回复：ok"}],
                 temperature=0.0,
                 max_tokens=512,
+                reasoning="off",
             )
             return {"ok": True, "detail": f"模型回复：{(text or '')[:60]}"}
         if section == "embedding":

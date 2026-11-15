@@ -11,11 +11,15 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from . import db, config, documents, graph, notes, rag
-from .providers import test_section, ProviderError
+from . import db, config, documents, folder_source, graph, notes, rag
+from .providers import test_section, list_models, ProviderError
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 FRONTEND = ROOT / "frontend"
+
+# 后台生成任务：客户端断开 SSE 后仍要跑完并落库。
+# 模块级 set 持有强引用，避免任务结束前被事件循环回收。
+_BACKGROUND_TASKS: set = set()
 
 app = FastAPI(title="RAG Graph QA", version="1.0.0")
 app.add_middleware(
@@ -50,11 +54,8 @@ async def frontend_no_cache(request, call_next):
     return response
 
 
-ALLOWED_SUFFIXES = {
-    ".pdf", ".docx", ".md", ".markdown", ".txt",
-    # 图片：走 OCR 识别文字（需在设置页启用 OCR）
-    ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff",
-}
+# 上传与文件夹扫描共用同一份受支持类型，避免两处白名单漂移
+ALLOWED_SUFFIXES = folder_source.SUPPORTED_SUFFIXES
 
 
 @app.on_event("startup")
@@ -104,12 +105,29 @@ async def test_conn(section: str):
     return await test_section(section)
 
 
+@app.get("/api/settings/models/{section}")
+async def probe_models(section: str):
+    """探测模型列表（GET {base_url}/models），附带各模型的原生上下文窗口与输出上限。
+
+    前端约定：先保存设置再调用，这样打码后的 Key 不必在浏览器里还原成明文。
+    失败也返回 200 + ok=false，前端直接把 error 显示在表单里即可。
+    """
+    if section not in ("llm", "embedding", "rerank", "ocr"):
+        raise HTTPException(400, "section 必须是 llm/embedding/rerank/ocr")
+    try:
+        return await list_models(section)
+    except ProviderError as e:
+        return {"ok": False, "models": [], "error": str(e)}
+
+
 # ---------------- 知识库 ----------------
 
 class KbIn(BaseModel):
     name: str
     # 默认 None：PUT 时前端只传 name，不应把已有描述冲成空串
     description: str | None = None
+    # 文件夹来源：创建时传入绝对路径即原地索引该目录，不再复制文件
+    source_dir: str | None = None
 
 
 @app.get("/api/kbs")
@@ -118,14 +136,28 @@ def list_kbs():
 
 
 @app.post("/api/kbs")
-def create_kb(body: KbIn):
+async def create_kb(body: KbIn, background: BackgroundTasks):
     name = (body.name or "").strip()
     if not name:
         raise HTTPException(400, "知识库名称不能为空")
     if len(name) > 60:
         raise HTTPException(400, "知识库名称过长（最多 60 字）")
-    kb_id = db.create_kb(name, body.description or "")
-    return {"ok": True, "id": kb_id}
+    source_dir = ""
+    if (body.source_dir or "").strip():
+        try:
+            source_dir = str(folder_source.normalize_dir(body.source_dir))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+    kb_id = db.create_kb(name, body.description or "", source_dir)
+    if not source_dir:
+        return {"ok": True, "id": kb_id}
+    try:
+        result = await asyncio.to_thread(folder_source.sync_kb, kb_id)
+    except (ValueError, OSError) as e:
+        # 校验通过后目录又被移走/无权读取：知识库保留，用户可稍后重新扫描
+        return {"ok": True, "id": kb_id, "source_dir": source_dir, "scan_error": str(e)}
+    background.add_task(_run_folder_pipeline, kb_id, result.pop("process_ids"))
+    return {"ok": True, "id": kb_id, "scan": result}
 
 
 @app.put("/api/kbs/{kb_id}")
@@ -149,6 +181,74 @@ def delete_kb(kb_id: int):
         raise HTTPException(400, "至少需要保留一个知识库")
     removed = db.delete_kb(kb_id)
     return {"ok": True, "removed_docs": removed}
+
+
+@app.post("/api/kbs/{kb_id}/source/scan")
+async def scan_kb_source(kb_id: int, background: BackgroundTasks):
+    """重新扫描文件夹来源：新增入库、变更重解析、已删除的只移出索引。
+
+    只统计与建记录，耗时的解析/向量化交给后台管线，前端轮询文档状态即可。
+    """
+    if not db.kb_exists(kb_id):
+        raise HTTPException(404, "知识库不存在")
+    try:
+        # 与解析管线互斥：避免扫描把正在处理的文档删掉或重置
+        async with _pipeline_lock:
+            result = await asyncio.to_thread(folder_source.sync_kb, kb_id)
+    except (ValueError, OSError) as e:
+        raise HTTPException(400, str(e))
+    background.add_task(_run_folder_pipeline, kb_id, result.pop("process_ids"))
+    return {"ok": True, **result}
+
+
+@app.get("/api/fs/dirs")
+def browse_dirs(path: str = ""):
+    """给「选择文件夹」用的后端目录浏览器：只列目录名，不读取任何文件内容。
+
+    浏览器安全模型不允许网页拿到本地绝对路径，因此由本机后端代为列目录；
+    服务无鉴权，局域网暴露时请配合 --host 127.0.0.1 使用。
+    """
+    raw = (path or "").strip().strip('"').strip("'")
+    if raw:
+        try:
+            cur = Path(raw).expanduser().resolve()
+        except OSError:
+            raise HTTPException(400, "路径无法解析")
+        if not cur.is_dir():
+            raise HTTPException(400, f"目录不存在：{cur}")
+    else:
+        home = Path.home()
+        cur = home if home.is_dir() else Path("/")
+    roots = []
+    if os.name == "nt":
+        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            drive = Path(f"{letter}:\\")
+            try:
+                if drive.exists():
+                    roots.append(str(drive))
+            except OSError:
+                continue
+    else:
+        roots = ["/"]
+    dirs = []
+    try:
+        entries = sorted(cur.iterdir(), key=lambda p: p.name.lower())
+    except PermissionError:
+        raise HTTPException(403, "没有权限访问该目录")
+    except OSError as e:
+        raise HTTPException(400, str(e))
+    for entry in entries:
+        try:
+            if entry.is_dir() and not entry.name.startswith("."):
+                dirs.append({"name": entry.name, "path": str(entry)})
+        except OSError:
+            continue
+    return {
+        "path": str(cur),
+        "parent": str(cur.parent) if cur.parent != cur else "",
+        "dirs": dirs,
+        "roots": roots,
+    }
 
 
 # ---------------- 文档 ----------------
@@ -191,7 +291,7 @@ async def upload(files: list[UploadFile] = File(...), kb_id: int | None = None,
     for f, safe_name in prepared:
         suffix = Path(safe_name).suffix.lower()
         doc_id = db.insert_document(safe_name, suffix, 0, "", kb_id=kb_id)
-        dest = db.UPLOAD_DIR / f"{doc_id}_{safe_name}"
+        dest = db.document_path_for(kb_id, doc_id, safe_name)
         size = 0
         hasher = hashlib.sha256()
         try:
@@ -237,22 +337,74 @@ async def upload(files: list[UploadFile] = File(...), kb_id: int | None = None,
             continue
         db.update_document(doc_id, size=size, content_hash=content_hash)
         saved_ids.append(doc_id)
-    for doc_id in saved_ids:
-        background.add_task(_run_pipeline, doc_id)
+    if saved_ids:
+        # 整批交给一个后台任务：文档逐个处理，全库双链只在最后重建一次。
+        # 旧实现 N 个文件 = N 个任务 = N 次全库 link_notes，批量导入时是 O(N²) 开销。
+        background.add_task(_run_batch_pipeline, saved_ids)
     return {"ok": True, "doc_ids": saved_ids, "skipped": skipped, "rejected": rejected}
 
 
 async def _run_pipeline(doc_id: int):
-    """串行执行后台管线，避免并发写库冲突。"""
+    """单文档管线（重解析入口）：文档级后处理一次，随后全库双链重建一次。"""
     async with _pipeline_lock:
-        await documents.process_document(doc_id)
-        await _post_graph_tasks(doc_id)
+        await _process_one(doc_id)
+        kb_id = (db.get_document(doc_id) or {}).get("kb_id")
+        await _finalize_kb_notes(kb_id)
 
 
-async def _post_graph_tasks(doc_id: int):
-    """图谱构建后处理：实体消解合并 + 实体描述生成 +（可选）图谱补全 + 笔记双链。
+async def _process_one(doc_id: int):
+    await documents.process_document(doc_id)
+    await _post_graph_tasks(doc_id, kb_finalize=False)
 
-    双链放在最后：先有实体与关系，再让笔记链接挂到同一张图上，形成「笔记 ↔ 概念」的闭环。
+
+async def _run_batch_pipeline(doc_ids: list[int]):
+    """批量上传：串行处理每个文档，最后只对涉及的知识库各做一次全库双链重建。"""
+    async with _pipeline_lock:
+        kb_ids = set()
+        for doc_id in doc_ids:
+            d = db.get_document(doc_id) or {}
+            if d.get("kb_id") is not None:
+                kb_ids.add(d["kb_id"])
+            try:
+                await _process_one(doc_id)
+            except Exception as e:
+                # 单个文档失败不能拖累同批其它文件
+                print(f"[pipeline] 文档#{doc_id} 处理失败（已忽略）：{e}")
+        for kb_id in kb_ids:
+            await _finalize_kb_notes(kb_id)
+
+
+async def _run_folder_pipeline(kb_id: int, doc_ids: list[int]):
+    """文件夹扫描后处理：逐个解析新增/变更文档，最后统一重建双链。
+
+    即使 doc_ids 为空也要跑（扫描可能只是移除了文件），否则删除文档后
+    指向它们的双链边会残留。
+    """
+    async with _pipeline_lock:
+        for doc_id in doc_ids:
+            try:
+                await _process_one(doc_id)
+            except Exception as e:
+                print(f"[folder] 文档#{doc_id} 处理失败（已忽略）：{e}")
+        await _finalize_kb_notes(kb_id)
+
+
+async def _finalize_kb_notes(kb_id):
+    """全库双链重建；只保留一次调用点，避免批量上传时反复全表扫描。"""
+    try:
+        if db.note_link_stats(kb_id)["notes"]:
+            edges = notes.link_notes(kb_id)
+            if edges:
+                print(f"[notes] 知识库#{kb_id} 双链边：{edges} 条")
+    except Exception as e:
+        print(f"[notes] 知识库#{kb_id} 双链重建失败（已忽略）：{e}")
+
+
+async def _post_graph_tasks(doc_id: int, *, kb_finalize: bool = True):
+    """图谱构建后处理：实体消解合并 + 实体描述生成 +（可选）图谱补全。
+
+    kb_finalize=True 时追加全库笔记双链重建；批量上传路径传 False，
+    由 _run_batch_pipeline 在整批结束后统一调用 _finalize_kb_notes。
     失败不影响主流程。
     """
     try:
@@ -266,13 +418,11 @@ async def _post_graph_tasks(doc_id: int):
             added = await graph.complete_graph_for_doc(doc_id)
             if added:
                 print(f"[graph] 文档#{doc_id} 图谱补全：新增 {added} 条推断关系")
-        kb_id = (db.get_document(doc_id) or {}).get("kb_id")
-        if db.note_link_stats(kb_id)["notes"]:
-            edges = notes.link_notes(kb_id)
-            if edges:
-                print(f"[notes] 知识库#{kb_id} 双链边：{edges} 条")
     except Exception as e:
         print(f"[graph] 文档#{doc_id} 图谱后处理失败（已忽略）：{e}")
+    if kb_finalize:
+        kb_id = (db.get_document(doc_id) or {}).get("kb_id")
+        await _finalize_kb_notes(kb_id)
 
 
 _pipeline_lock = asyncio.Lock()
@@ -301,8 +451,10 @@ async def reprocess_doc(doc_id: int, background: BackgroundTasks):
     doc = db.get_document(doc_id)
     if not doc:
         raise HTTPException(404, "文档不存在")
-    path = db.UPLOAD_DIR / f"{doc_id}_{Path(doc['filename']).name}"
+    path = db.resolve_document_path(doc)
     if not path.exists():
+        if (doc.get("source_path") or "").strip():
+            raise HTTPException(400, "原文件已不在文件夹原位，请重新扫描或检查该目录")
         raise HTTPException(400, "原始文件已丢失，请重新上传")
     db.reset_document_for_reprocess(doc_id)
     background.add_task(_run_pipeline, doc_id)
@@ -433,14 +585,13 @@ class ChatIn(BaseModel):
     mode: str | None = None   # 临时覆盖检索模式 vector/graph/graph_read/hybrid/insights
     kb_id: int | None = None  # 本次问答限定的知识库
     web: bool | None = False  # 本次问答是否启用免费联网搜索
+    # 本次问答的思考深度覆盖（off/minimal/low/medium/high）；留空沿用设置默认
+    reasoning: str | None = None
 
 
-@app.post("/api/chat")
-async def chat(body: ChatIn):
+def _prepare_chat_sync(body: ChatIn):
+    """聊天前置的同步 DB 操作（含建会话与写用户消息两次事务），整体放入线程池。"""
     query = body.query.strip()
-    if not query:
-        raise HTTPException(400, "问题不能为空")
-    # 已有会话沿用其绑定的知识库；新会话使用传入的知识库
     kb_id = body.kb_id
     if body.chat_id:
         chat_row = db.get_chat(body.chat_id)
@@ -457,38 +608,73 @@ async def chat(body: ChatIn):
         body.chat_id = db.create_chat(query[:24], kb_id=kb_id)
     history = db.get_messages(body.chat_id)
     db.add_message(body.chat_id, "user", query)
+    return kb_id, history
 
-    async def gen():
-        answer_parts = []
-        refs = []
-        msg_id = None
-        stats = None
+
+@app.post("/api/chat")
+async def chat(body: ChatIn):
+    query = body.query.strip()
+    if not query:
+        raise HTTPException(400, "问题不能为空")
+    kb_id, history = await asyncio.to_thread(_prepare_chat_sync, body)
+
+    # 生成与 SSE 连接解耦：produce 是独立任务，客户端切页 / 断开连接只会结束
+    # 响应生成器 gen()，不会取消生成。完整回答照常写库，前端切回来即可恢复。
+    queue: asyncio.Queue = asyncio.Queue()
+    _DONE = object()
+
+    async def produce():
+        answer_parts, refs, stats, msg_id = [], [], None, None
         try:
             async for ev in rag.answer_stream_events(
-                query, history, mode_override=body.mode, kb_id=kb_id, web=bool(body.web)
+                query, history, mode_override=body.mode, kb_id=kb_id, web=bool(body.web),
+                reasoning=(body.reasoning or None),
             ):
+                await queue.put(ev)
                 if ev["event"] == "meta":
                     refs = ev["data"].get("refs", [])
-                if ev["event"] == "stats":
+                elif ev["event"] == "stats":
                     stats = ev["data"]
-                if ev["event"] == "delta":
+                elif ev["event"] == "delta":
                     answer_parts.append(ev["data"]["text"])
-                payload = json.dumps(ev["data"], ensure_ascii=False)
-                yield f"event: {ev['event']}\ndata: {payload}\n\n"
-        except Exception as e:  # 兜底：不让连接悬挂
-            yield f"event: error\ndata: {json.dumps({'message': str(e)[:300]}, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            await queue.put({"event": "error", "data": {"message": str(e)[:300]}})
         finally:
-            if answer_parts:
-                msg_id = db.add_message(body.chat_id, "assistant", "".join(answer_parts), refs, stats=stats)
-            else:
-                msg_id = db.add_message(
-                    body.chat_id, "assistant",
-                    "（生成失败，请检查「设置」中的模型配置）", [],
-                )
-        yield f"event: end\ndata: {json.dumps({'chat_id': body.chat_id, 'message_id': msg_id, 'kb_id': kb_id}, ensure_ascii=False)}\n\n"
+            # 无论客户端是否还连着，这一轮结果都要落库
+            try:
+                text = "".join(answer_parts)
+                if text.strip():
+                    msg_id = db.add_message(body.chat_id, "assistant", text, refs, stats=stats)
+                else:
+                    msg_id = db.add_message(
+                        body.chat_id, "assistant",
+                        "（本轮回答未完成：模型未返回内容或生成被中断，请重新提问）", [],
+                    )
+            except Exception:
+                pass
+            await queue.put({"event": "end", "data": {
+                "chat_id": body.chat_id, "message_id": msg_id, "kb_id": kb_id}})
+            await queue.put(_DONE)
 
+    task = asyncio.create_task(produce())
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+    async def gen():
+        # 会话 id 必须在流开始时立即下发：问答消息已落库，前端切换页面 / 刷新后
+        # 要靠它恢复记录。只放在 end 事件里，连接一旦中断就再也找不到这轮对话。
+        yield f"event: chat\ndata: {json.dumps({'chat_id': body.chat_id, 'kb_id': kb_id}, ensure_ascii=False)}\n\n"
+        while True:
+            ev = await queue.get()
+            if ev is _DONE:
+                break
+            yield f"event: {ev['event']}\ndata: {json.dumps(ev['data'], ensure_ascii=False)}\n\n"
+
+    # 会话 id 同时放进响应头：fetch 一返回前端就能持久化，
+    # 比等第一个 SSE 分块更可靠（刚发送就切走也不会丢会话归属）。
     return StreamingResponse(gen(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                                      "X-Chat-Id": str(body.chat_id)})
 
 
 @app.get("/api/chats")
@@ -503,18 +689,24 @@ class FeedbackIn(BaseModel):
 
 @app.post("/api/feedback")
 async def feedback(body: FeedbackIn):
-    """回答反馈：把赞/踩记录到该回答引用的每个 chunk，供检索加权学习。"""
-    msg = db.get_message(body.message_id)
-    if not msg or msg["role"] != "assistant":
-        raise HTTPException(400, "消息不存在或不是助手回答")
-    query = db.prev_user_query(msg["chat_id"], body.message_id)
-    vote = 1 if body.vote >= 0 else -1
-    recorded = 0
-    for r in msg["refs"]:
-        cid = r.get("chunk_id") if isinstance(r, dict) else None
-        if cid:
-            db.add_feedback(msg["chat_id"], body.message_id, cid, query, vote)
-            recorded += 1
+    """回答反馈：把赞/踩记录到该回答引用的每个 chunk，供检索加权学习。
+
+    整段同步 DB 操作放进线程池；写入合并成一次事务，避免每个引用一次 commit。
+    """
+    def _sync():
+        msg = db.get_message(body.message_id)
+        if not msg or msg["role"] != "assistant":
+            raise HTTPException(400, "消息不存在或不是助手回答")
+        query = db.prev_user_query(msg["chat_id"], body.message_id)
+        vote = 1 if body.vote >= 0 else -1
+        items = [
+            (msg["chat_id"], body.message_id, r["chunk_id"], query, vote)
+            for r in msg["refs"]
+            if isinstance(r, dict) and r.get("chunk_id")
+        ]
+        return db.add_feedback_bulk(items)
+
+    recorded = await asyncio.to_thread(_sync)
     return {"ok": True, "recorded": recorded}
 
 

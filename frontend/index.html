@@ -75,8 +75,18 @@
             <input type="checkbox" id="web-search"> 联网搜索
           </label>
         </div>
+        <div class="tb-group">
+          <label>思考深度</label>
+          <select id="chat-reasoning" title="本次对话的思考深度：只影响本轮问答，不改动设置。跟随设置 = 用「模型设置」里的默认值">
+            <option value="">跟随设置</option>
+            <option value="off">关闭</option>
+            <option value="minimal">极简</option>
+            <option value="low">低</option>
+            <option value="medium">中</option>
+            <option value="high">高</option>
+          </select>
+        </div>
         <button class="small" id="btn-debug" title="查看检索命中详情，不生成回答">检索调试</button>
-        <span class="tb-spacer"></span>
         <span class="sub" id="kb-status"></span>
       </div>
       <div class="chat-messages" id="chat-messages">
@@ -113,26 +123,34 @@
           <div class="kb-tabs" id="kb-tabs"></div>
           <div class="kb-actions">
             <button class="small" id="btn-new-kb" title="新建一个知识库">＋ 新建</button>
+            <button class="small" id="btn-rescan-kb" style="display:none" title="重新扫描文件夹来源：新增文件入库、已删除文件移出索引">重扫目录</button>
             <button class="small" id="btn-rename-kb" title="重命名当前知识库">✎ 重命名</button>
             <button class="small" id="btn-notes" title="补解析存量 Markdown 笔记并重建双链（升级前上传的文档也能补齐）">笔记双链</button>
             <button class="small danger" id="btn-del-kb" title="删除当前知识库及其全部文档">删除</button>
           </div>
+        </div>
+        <div class="kb-source" id="kb-source" style="display:none">
+          <span class="kb-source-label">文件夹来源</span>
+          <code id="kb-source-path"></code>
+          <span class="kb-source-hint">原地索引，不复制文件；目录内容变化后点「重扫目录」</span>
         </div>
         <div class="upload-zone" id="upload-zone">
           <div class="uz-head">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>
             拖拽文件到此处，或点击选择上传
           </div>
-          <div>上传到当前知识库：<b id="upload-kb-name">—</b>。支持 PDF / Word(.docx) / Markdown / TXT / 图片(PNG/JPG)，可多选，上传后自动分块、向量化<span id="upload-graph-tip">、构建知识图谱</span>。Obsidian 笔记会自动解析 <code>[[双链]]</code>、标签与 frontmatter，生成反链接（也支持 <code>[文本](笔记.md)</code>；升级前上传的 Markdown 点右上「笔记双链」补解析）</div>
+          <div class="uz-desc">上传到当前知识库：<b id="upload-kb-name">—</b>。支持 PDF / Word(.docx) / Markdown / TXT / 图片(PNG/JPG)，可多选，上传后自动分块、向量化<span id="upload-graph-tip">、构建知识图谱</span>。Obsidian 笔记会自动解析 <code>[[双链]]</code>、标签与 frontmatter，生成反链接（也支持 <code>[文本](笔记.md)</code>；升级前上传的 Markdown 点右上「笔记双链」补解析）</div>
           <div class="uz-tip" id="ocr-upload-tip"></div>
         </div>
         <input type="file" id="file-input" multiple accept=".pdf,.docx,.md,.markdown,.txt,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff" style="display:none">
-        <table class="docs" id="docs-table">
-          <thead><tr>
-            <th>文件名</th><th class="num">大小</th><th>状态</th><th class="num">分块</th><th class="num">三元组</th><th>向量模型</th><th class="actions">操作</th>
-          </tr></thead>
-          <tbody id="docs-tbody"></tbody>
-        </table>
+        <div class="table-scroll" id="docs-table-wrap">
+          <table class="docs" id="docs-table">
+            <thead><tr>
+              <th>文件名</th><th class="num">大小</th><th>状态</th><th class="num">分块</th><th class="num">三元组</th><th>向量模型</th><th class="actions">操作</th>
+            </tr></thead>
+            <tbody id="docs-tbody"></tbody>
+          </table>
+        </div>
         <div class="entity-panel note-panel" id="note-panel">
           <div class="ename" id="note-panel-title"></div>
           <div class="type" id="note-panel-meta"></div>
@@ -182,22 +200,31 @@
     <section class="view" id="view-settings">
       <div class="view-header">
         <h2>模型设置</h2>
-        <span class="sub">默认预设均为免费渠道；也支持本地 Ollama 与任意 OpenAI 兼容 API</span>
+        <span class="sub">默认预设均为免费渠道；也支持本地 Ollama / llama.cpp / LM Studio 与任意 OpenAI 兼容 API。填好 URL 与 Key 后点「探测模型」即可下拉选择，并按模型原生上下文窗口与思考深度工作</span>
       </div>
       <div class="view-body">
         <div class="settings-wrap" id="settings-wrap">
           <div class="card">
             <h3><span class="icon-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>对话模型（LLM）</h3>
-            <div class="desc">用于回答生成与知识图谱抽取。只用硅基流动一把 Key 即可：默认 GLM-4-9B-0414（最快最省），也可选 DeepSeek-R1-0528-Qwen3-8B / Qwen3-8B（推理模型，更慢但复杂问题更强）；本地 Ollama 亦可</div>
+            <div class="desc">用于回答生成与知识图谱抽取。填好 Base URL 与 API Key 后点「探测模型」，可直接从服务端读取模型列表（含各自的上下文窗口），点选即用；也支持 Ollama / llama.cpp / LM Studio 与任意 OpenAI 兼容 API（含 1M 上下文的云端模型）</div>
             <div class="field-grid">
               <div class="field"><label>提供商预设</label><select id="llm-provider"></select></div>
-              <div class="field"><label>模型名称</label><input id="llm-model" list="llm-models" placeholder="模型名"><datalist id="llm-models"></datalist></div>
+              <div class="field full"><label>模型名称</label>
+                <div class="row" style="gap:8px;flex-wrap:nowrap">
+                  <select id="llm-model-select" style="display:none;flex:1"></select>
+                  <input id="llm-model" list="llm-models" placeholder="模型名" style="flex:1"><datalist id="llm-models"></datalist>
+                  <button type="button" class="small" id="llm-discover" title="用当前 Base URL 与 API Key 调 GET /models，读取模型列表与上下文窗口">探测模型</button>
+                </div>
+                <div class="hint" id="llm-model-hint"></div>
+              </div>
+              <div class="field"><label>上下文窗口（tokens，0=未知）</label><input id="llm-context-length" type="number" min="0" max="20000000" step="1000" value="0" title="探测模型时自动写入。用于按模型原生窗口决定生成长度与引用条数，可手动修正"></div>
+              <div class="field"><label>最大输出 tokens（0=未知）</label><input id="llm-max-output" type="number" min="0" max="1000000" step="1024" value="0" title="探测模型时自动写入：服务商报告的单次输出上限。填了会优先用它决定单次生成长度"></div>
               <div class="field full"><label>快速填入（<span id="llm-quick-label">当前预设可用模型</span>）</label>
                 <div class="row" id="llm-quick" style="gap:8px;flex-wrap:wrap"></div>
               </div>
               <div class="field full"><label>API Base URL（OpenAI 兼容）</label><input id="llm-base-url" placeholder="https://api.siliconflow.cn/v1"></div>
               <div class="field full"><label>API Key</label>
-                <div class="row"><input id="llm-api-key" type="password" placeholder="sk-…（本地 Ollama 可留空）"><button id="llm-test">测试</button></div>
+                <div class="row"><input id="llm-api-key" type="password" placeholder="sk-…（本地服务可留空）"><button id="llm-test">测试</button></div>
                 <div class="test-result" id="llm-test-result"></div>
               </div>
             </div>
@@ -209,10 +236,17 @@
             <div class="desc">文档与查询向量化。免费推荐：硅基流动 BAAI/bge-m3 / 本地 Ollama bge-m3</div>
             <div class="field-grid">
               <div class="field"><label>提供商预设</label><select id="emb-provider"></select></div>
-              <div class="field"><label>模型名称</label><input id="emb-model" list="emb-models" placeholder="模型名"><datalist id="emb-models"></datalist></div>
+              <div class="field full"><label>模型名称</label>
+                <div class="row" style="gap:8px;flex-wrap:nowrap">
+                  <select id="emb-model-select" style="display:none;flex:1"></select>
+                  <input id="emb-model" list="emb-models" placeholder="模型名" style="flex:1"><datalist id="emb-models"></datalist>
+                  <button type="button" class="small" id="emb-discover" title="用当前 Base URL 与 API Key 调 GET /models 读取模型列表">探测模型</button>
+                </div>
+                <div class="hint" id="emb-model-hint"></div>
+              </div>
               <div class="field full"><label>API Base URL</label><input id="emb-base-url" placeholder="https://api.siliconflow.cn/v1"></div>
               <div class="field full"><label>API Key</label>
-                <div class="row"><input id="emb-api-key" type="password" placeholder="sk-…（本地 Ollama 可留空）"><button id="emb-test">测试</button></div>
+                <div class="row"><input id="emb-api-key" type="password" placeholder="sk-…（本地服务可留空）"><button id="emb-test">测试</button></div>
                 <div class="test-result" id="emb-test-result"></div>
               </div>
             </div>
@@ -225,7 +259,14 @@
             <div style="margin-bottom:12px"><label class="switch"><input type="checkbox" id="rr-enabled"> 启用重排序</label></div>
             <div class="field-grid" id="rr-fields">
               <div class="field"><label>提供商预设</label><select id="rr-provider"></select></div>
-              <div class="field"><label>模型名称</label><input id="rr-model" list="rr-models" placeholder="模型名"><datalist id="rr-models"></datalist></div>
+              <div class="field full"><label>模型名称</label>
+                <div class="row" style="gap:8px;flex-wrap:nowrap">
+                  <select id="rr-model-select" style="display:none;flex:1"></select>
+                  <input id="rr-model" list="rr-models" placeholder="模型名" style="flex:1"><datalist id="rr-models"></datalist>
+                  <button type="button" class="small" id="rr-discover" title="用当前 Base URL 与 API Key 调 GET /models 读取模型列表">探测模型</button>
+                </div>
+                <div class="hint" id="rr-model-hint"></div>
+              </div>
               <div class="field full"><label>API Base URL</label><input id="rr-base-url" placeholder="https://api.siliconflow.cn/v1"></div>
               <div class="field full"><label>API Key</label>
                 <div class="row"><input id="rr-api-key" type="password" placeholder="sk-…"><button id="rr-test">测试</button></div>
@@ -241,7 +282,14 @@
             <div style="margin-bottom:12px"><label class="switch"><input type="checkbox" id="ocr-enabled"> 启用 OCR</label></div>
             <div class="field-grid" id="ocr-fields">
               <div class="field"><label>提供商预设</label><select id="ocr-provider"></select></div>
-              <div class="field"><label>模型名称</label><input id="ocr-model" list="ocr-models" placeholder="模型名"><datalist id="ocr-models"></datalist></div>
+              <div class="field full"><label>模型名称</label>
+                <div class="row" style="gap:8px;flex-wrap:nowrap">
+                  <select id="ocr-model-select" style="display:none;flex:1"></select>
+                  <input id="ocr-model" list="ocr-models" placeholder="模型名" style="flex:1"><datalist id="ocr-models"></datalist>
+                  <button type="button" class="small" id="ocr-discover" title="用当前 Base URL 与 API Key 调 GET /models 读取模型列表">探测模型</button>
+                </div>
+                <div class="hint" id="ocr-model-hint"></div>
+              </div>
               <div class="field full"><label>快速填入（<span id="ocr-quick-label">当前预设可用模型</span>）</label>
                 <div class="row" id="ocr-quick" style="gap:8px;flex-wrap:wrap"></div>
               </div>
@@ -257,8 +305,8 @@
           </div>
 
           <div class="card">
-            <h3><span class="icon-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg></span>检索与图谱参数</h3>
-            <div class="desc"></div>
+            <h3><span class="icon-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg></span>检索、生成与图谱参数</h3>
+            <div class="desc">生成长度与引用条数默认跟随「对话模型」里探测到的原生上下文窗口（1M 窗口不必再手工调参）。思考深度按服务商自动翻译成对应字段；「自动识别」认不出服务商时不发送任何思考参数，若选了深度却没生效，请把「思考参数口径」改成对应的一家</div>
             <div class="field-grid">
               <div class="field"><label>默认检索模式</label>
                 <select id="cfg-mode">
@@ -270,7 +318,33 @@
                   <option value="natural">纯模型问答（不走检索）</option>
                 </select>
               </div>
-              <div class="field"><label>Top K（引用条数）</label><input id="cfg-topk" type="number" min="1" max="20" value="6"></div>
+              <div class="field"><label>Top K（引用条数）</label><input id="cfg-topk" type="number" min="1" max="20" value="6" title="基础条数。勾选下方「按模型原生上下文扩容」后，窗口越大自动召回越多（1M 窗口最多约 30 条）"></div>
+              <div class="field"><label>单次回答最大生成 token 数</label>
+                <input id="cfg-max-tokens" type="number" min="0" max="262144" step="512" value="0" title="填 0 表示不传该字段，由服务端决定；勾选「自动」时按模型原生上下文窗口/输出上限推导。超长回答靠「自动续写轮数」继续写下去">
+                <label class="switch" style="margin-top:6px"><input type="checkbox" id="cfg-max-tokens-auto" checked> 自动（按模型原生上下文窗口）</label>
+              </div>
+              <div class="field"><label>自动续写轮数（0=关闭）</label><input id="cfg-max-cont" type="number" min="0" max="10" step="1" value="4" title="被生成长度上限截断时，自动带着已写内容继续请求下一轮，相当于解除总长度上限"></div>
+              <div class="field"><label>思考深度</label>
+                <select id="cfg-reasoning-level" title="推理模型的思考强度。默认不干预：不发任何思考参数，换成陌生服务商也不会因未知字段被拒">
+                  <option value="">不干预（默认）</option>
+                  <option value="off">关闭思考</option>
+                  <option value="minimal">极简</option>
+                  <option value="low">低</option>
+                  <option value="medium">中</option>
+                  <option value="high">高</option>
+                </select>
+              </div>
+              <div class="field"><label>思考参数口径</label>
+                <select id="cfg-reasoning-protocol" title="同一件事各家字段不同：reasoning_effort（OpenAI/Gemini 兼容层）、reasoning（OpenRouter）、enable_thinking（Qwen3）、thinking budget（Anthropic 兼容层）。自动识别会按 Base URL 与模型名选择">
+                  <option value="auto">自动识别（推荐）</option>
+                  <option value="effort">reasoning_effort</option>
+                  <option value="openrouter">OpenRouter reasoning</option>
+                  <option value="qwen">Qwen enable_thinking</option>
+                  <option value="thinking">Anthropic thinking budget</option>
+                  <option value="none">不发送</option>
+                </select>
+              </div>
+              <div class="field full"><label class="switch"><input type="checkbox" id="cfg-native-context" checked> 按模型原生上下文窗口扩容检索（窗口越大自动召回越多引用）</label></div>
               <div class="field"><label>图谱扩展跳数</label><input id="cfg-hops" type="number" min="1" max="3" value="2"></div>
               <div class="field"><label>上传文档时</label>
                 <label class="switch" style="margin-top:6px"><input type="checkbox" id="cfg-build-graph" checked> 自动构建知识图谱</label>
@@ -280,10 +354,10 @@
           </div>
 
           <div class="card">
-            <h3><span class="icon-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5 6.5 16.8M12 7.5l5.5 9.3M7.5 19h9"/></svg></span>知识图谱本体（Ontology）</h3>
+            <h3><span class="icon-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5 6.5 16.8M12 7.5l5.5 9.3M7.5 19h9"/></svg></span>知识图谱本体（Ontology）<button class="help-btn" id="onto-help" type="button" title="什么是「本体」？点击查看详细教程" aria-label="本体（Ontology）使用教程">?</button></h3>
             <div class="desc">自定义实体与关系类型，约束 LLM 抽取口径，让图谱更贴合你的领域（对齐 cognee 的 ontology 能力）。留空则使用内置通用类型。</div>
             <div style="margin-bottom:12px"><label class="switch"><input type="checkbox" id="onto-enabled"> 启用自定义本体</label></div>
-            <div class="field-grid">
+            <div class="field-grid" id="onto-fields">
               <div class="field full"><label>实体类型（换行或逗号分隔）</label>
                 <textarea id="onto-entity-types" rows="3" placeholder="人物&#10;公司&#10;技术&#10;产品"></textarea>
               </div>
@@ -292,7 +366,7 @@
               </div>
               <div class="field full"><label class="switch"><input type="checkbox" id="onto-filter-search"> 图谱检索时仅匹配上述实体类型</label></div>
             </div>
-            <div class="preset-note">修改本体后，对已有文档点「建图谱」可全量重建以应用新类型。</div>
+            <div class="preset-note" id="onto-note">修改本体后，对已有文档点「建图谱」可全量重建以应用新类型。</div>
           </div>
 
           <div style="display:flex;gap:10px;margin-top:4px">
@@ -306,6 +380,40 @@
 </div>
 
 <!-- 检索调试弹窗 -->
+<div class="debug-modal" id="kb-modal">
+  <div class="debug-box kb-box">
+    <h3>新建知识库 <span class="sub">可选：直接使用本地文件夹作为数据来源</span></h3>
+    <label class="kb-field">
+      <span>名称</span>
+      <input id="kb-name" placeholder="如：产品手册 / 法规库 / 项目资料" maxlength="60">
+    </label>
+    <label class="kb-field">
+      <span>文件夹（可选）</span>
+      <span class="kb-path-row">
+        <input id="kb-source-input" placeholder="留空表示先建空库，稍后再上传文件">
+        <button class="small" id="kb-browse">浏览…</button>
+      </span>
+    </label>
+    <div class="kb-browse" id="kb-browse-panel" style="display:none">
+      <div class="kb-browse-bar">
+        <button class="small" id="kb-up">上一级</button>
+        <code id="kb-cur-path">—</code>
+      </div>
+      <div class="kb-drives" id="kb-roots"></div>
+      <div class="kb-dir-list" id="kb-dir-list"></div>
+      <div class="kb-browse-foot">
+        <button class="small" id="kb-use-cur">使用当前目录</button>
+      </div>
+    </div>
+    <div class="kb-hint">选择文件夹后会原地索引其中的 PDF / Word / Markdown / TXT / 图片，原始文件不会被复制或删除。</div>
+    <div class="kb-error" id="kb-error"></div>
+    <div class="kb-foot">
+      <button class="small" id="kb-cancel">取消</button>
+      <button class="primary" id="kb-create">创建</button>
+    </div>
+  </div>
+</div>
+
 <div class="debug-modal" id="debug-modal">
   <div class="debug-box">
     <h3>检索调试 <span class="sub">只检索，不生成回答</span></h3>
@@ -315,6 +423,39 @@
       <button id="debug-close">关闭</button>
     </div>
     <div id="debug-result"></div>
+  </div>
+</div>
+
+<!-- 本体（Ontology）使用教程 -->
+<div class="debug-modal" id="onto-help-modal">
+  <div class="debug-box help-box">
+    <h3>「知识图谱本体（Ontology）」使用教程<button class="small" id="onto-help-close" type="button">关闭</button></h3>
+    <div class="help-lead">本体 = 一份<b>「类型清单」</b>：预先告诉抽取图谱的 LLM，你的文档里有哪几类<b>实体</b>、它们之间有哪几类<b>关系</b>，让抽取结果贴着你的领域走，而不是模型自由发挥。</div>
+    <h4>为什么需要它</h4>
+    <ul>
+      <li><b>类型归一：</b>没有清单时，同一类东西可能被抽成「人物 / 人名 / 角色」好几个名字，图谱杂乱、难以过滤。</li>
+      <li><b>口径可控：</b>清单约束抽取方向，节点可按类型归组着色，检索时可只看特定类型。</li>
+      <li><b>领域适配：</b>小说、法律、技术文档各有各的关注对象，内置通用类型往往抓不住重点。</li>
+    </ul>
+    <h4>怎么用（四步）</h4>
+    <ol>
+      <li>打开上方「启用自定义本体」开关；</li>
+      <li><b>实体类型</b>：每行一个（逗号分隔也可以）。例：<code>人物</code>、<code>组织</code>、<code>地点</code>、<code>事件</code>、<code>作品</code>；</li>
+      <li><b>关系类型</b>：用<b>动宾短语</b>。例：<code>任职于</code>、<code>创立</code>、<code>位于</code>、<code>参与</code>、<code>创作</code>；</li>
+      <li>点「保存设置」。新上传的文档自动按新本体抽取；<b>已有文档</b>到「文档库」逐个点「建图谱」全量重建后生效。</li>
+    </ol>
+    <h4>配合「图谱检索时仅匹配上述实体类型」</h4>
+    <p>勾选后，检索阶段只把类型清单内的实体喂给回答模型，清单外的实体不参与召回——回答更聚焦，代价是可能漏掉清单外但相关的内容。</p>
+    <h4>不同领域的清单示例</h4>
+    <div class="help-example"><b>小说 / 历史：</b>人物、势力、地点、事件 ｜ 效忠于、敌对、发生于、统治</div>
+    <div class="help-example"><b>技术文档：</b>组件、接口、协议、问题 ｜ 依赖、调用、导致、兼容</div>
+    <div class="help-example"><b>法律文书：</b>当事人、法条、罪名、判决 ｜ 触犯、依据、判处、上诉</div>
+    <h4>实用建议</h4>
+    <ul>
+      <li>从 <b>5–10 个实体类型、5–8 个关系类型</b>起步；清单太长会稀释抽取质量；</li>
+      <li>关系类型用动词短语（「任职于」），不要用名词（「任职关系」）；</li>
+      <li>拿不准就先留空——内置通用类型已经够用，看过默认效果再决定要不要定制。</li>
+    </ul>
   </div>
 </div>
 

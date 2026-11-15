@@ -305,7 +305,7 @@ def resync_document(doc) -> dict:
     filename = doc.get("filename") or ""
     if not is_note(filename):
         return None
-    path = db.UPLOAD_DIR / f"{doc['id']}_{Path(filename).name}"
+    path = db.resolve_document_path(doc)
     if not path.exists():
         return None
     text = extract_text(path)
@@ -335,51 +335,74 @@ def link_notes(kb_id: int = None) -> int:
     """把已解析的双链写成图谱边（kind='wikilink'），返回新建边数。
 
     幂等：先清掉范围内旧的双链边再重建，保证重解析/重复上传不会让边叠加。
+    全库笔记列表、出链、分块文本都一次批量取回：原先每篇笔记一次出链查询、
+    每条链接两次 `text LIKE '%...%'`（前置通配必然全表扫描），是上传后最重的 N+1。
     """
     db.resolve_note_links(kb_id)
     db.clear_wikilink_relations(kb_id)
-    added = 0
-    seen = set()
-    eid_cache = {}
+    all_notes = db.notes_in_kb(kb_id)
+    doc_ids = [n["doc_id"] for n in all_notes]
+    outlinks = db.note_outlinks_bulk(doc_ids, limit=MAX_LINKS_PER_NOTE)
+    chunks = db.chunks_by_docs(doc_ids)
 
-    def eid_of(title: str) -> int:
-        if title not in eid_cache:
-            eid_cache[title] = _entity_for(title)
-        return eid_cache[title]
-
-    pending = []
-    for note in db.notes_in_kb(kb_id):
-        src_doc = note["doc_id"]
-        src_title = note["title"]
-        for out in db.note_outlinks(src_doc, limit=MAX_LINKS_PER_NOTE):
+    # 先汇总所有需要建实体的标题，一次事务批量解析：
+    # 原先每个标题一次 SELECT + 可能 INSERT/commit，30 篇笔记就有上百条 SQL。
+    candidates = []
+    for note in all_notes:
+        for out in outlinks.get(note["doc_id"], []):
             if not out.get("dst_doc_id"):
                 continue
             dst_title = out.get("dst_doc_title") or out.get("dst_title") or ""
-            if not dst_title or db.note_norm(dst_title) == db.note_norm(src_title):
+            if not dst_title or db.note_norm(dst_title) == db.note_norm(note["title"]):
                 continue
-            relation = "嵌入" if out.get("kind") == "embed" else "链接到"
-            key = (src_title, dst_title, relation)
-            if key in seen:
-                continue
-            seen.add(key)
-            # 引用溯源：按 `[[目标` 能在原文里稳定命中（context 已剥掉链接语法，直接 LIKE 会失败）
-            chunk_id = (
-                db.chunk_id_for_text(src_doc, f"[[{out.get('dst_title') or ''}")
-                or db.chunk_id_for_text(src_doc, (out.get("context") or "")[:60])
-            )
-            pending.append((eid_of(src_title), eid_of(dst_title), relation,
-                            chunk_id, src_doc, "wikilink"))
-            added += 1
+            candidates.append((note, out, dst_title))
+    titles = {n["title"] for n in all_notes} | {c[2] for c in candidates}
+    eid_map = db.ensure_entities_bulk(titles, NOTE_ENTITY_TYPE)
+
+    def eid_of(title: str):
+        return eid_map.get(title.strip().lower())
+
+    def locate(src_doc: int, needle: str):
+        """内存里按大小写不敏感的子串匹配定位分块，取代不可索引的 LIKE 全表扫描。"""
+        if not needle:
+            return None
+        low = needle.lower()
+        for cid, text in chunks.get(src_doc, []):
+            if low in text.lower():
+                return cid
+        return None
+
+    pending, seen, added = [], set(), 0
+    for note, out, dst_title in candidates:
+        src_title = note["title"]
+        relation = "嵌入" if out.get("kind") == "embed" else "链接到"
+        key = (src_title, dst_title, relation)
+        if key in seen:
+            continue
+        seen.add(key)
+        hid, tid = eid_of(src_title), eid_of(dst_title)
+        if not hid or not tid:
+            continue
+        # 引用溯源：按 `[[目标` 能在原文里稳定命中（context 已剥掉链接语法，直接 LIKE 会失败）
+        chunk_id = (
+            locate(note["doc_id"], f"[[{out.get('dst_title') or ''}")
+            or locate(note["doc_id"], (out.get("context") or "")[:60])
+        )
+        pending.append((hid, tid, relation, chunk_id, note["doc_id"], "wikilink"))
+        added += 1
     db.insert_relations_bulk(pending)
 
-    # 笔记实体也要有描述，否则图解读里的实体档案只有名字，模型无法判断笔记讲什么。
-    # 只在描述为空时用首段兜底，绝不覆盖 LLM 抽取阶段生成的摘要。
-    for note in db.notes_in_kb(kb_id):
-        chunks = db.note_chunks(note["doc_id"], limit=1)
-        if chunks:
-            excerpt = _plain_excerpt(chunks[0]["text"])
-            if excerpt:
-                db.set_entity_description_if_empty(eid_of(note["title"]), excerpt)
+    # 笔记实体也要有描述，否则图解读里的实体档案只有名字。只在描述为空时
+    # 用首段兜底；批量单事务写入，不再每篇笔记一次 UPDATE + commit。
+    desc_items = []
+    for note in all_notes:
+        first = chunks.get(note["doc_id"], [])[:1]
+        if first:
+            excerpt = _plain_excerpt(first[0][1])
+            eid = eid_of(note["title"])
+            if excerpt and eid:
+                desc_items.append((eid, excerpt))
+    db.set_entity_descriptions_if_empty(desc_items)
     return added
 
 

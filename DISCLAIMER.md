@@ -97,6 +97,17 @@ actually paid by you for the Software (which is zero if you have not paid any).
 
 ## 开源许可 / Open Source License
 
-本软件采用 MIT 许可证发布，详见 `LICENSE` 文件。
-This Software is released under the MIT License, see the `LICENSE` file for
-details.
+本软件采用 **GNU Affero General Public License v3.0（AGPL-3.0）** 发布，
+详见根目录 `LICENSE` 文件（完整的官方协议文本）。
+This Software is released under the **GNU Affero General Public License v3.0
+(AGPL-3.0)**, see the `LICENSE` file for the full official license text.
+
+之所以选择 AGPL-3.0：本项目依赖 PyMuPDF 完成 PDF 渲染与文本提取，而 PyMuPDF
+采用 AGPL-3.0 授权，因此整体按 AGPL-3.0 分发。若你需要闭源商用或其它授权方式，
+请自行评估并取得 PyMuPDF（Artifex）的商业授权，或替换该依赖。
+
+Why AGPL-3.0: this project depends on PyMuPDF for PDF rendering and text
+extraction, and PyMuPDF is licensed under AGPL-3.0, so the project as a whole is
+distributed under AGPL-3.0. If you need closed-source commercial use or another
+license, obtain a commercial license from Artifex (PyMuPDF) or replace that
+dependency.

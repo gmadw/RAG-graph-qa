@@ -29,12 +29,46 @@
 
 ## 🚀 快速开始
 
-### Windows
+### 1. 安装依赖（推荐先做一次）
+
+项目根目录提供独立安装脚本，会在**项目根目录**创建虚拟环境 `.venv`，并按依赖清单安装全部包
+（依赖清单优先用根目录 `requirements.txt`，没有时用 `backend/requirements.txt`）。
+脚本可重复执行：已存在的 `.venv` 会被复用，pip 只补装缺失的包。
+
+**Windows**（CMD / PowerShell，或直接双击）：
+
+```bat
+install.bat
+```
+
+**macOS / Linux**：
+
+```bash
+chmod +x install.sh    # 首次需要：赋予可执行权限
+./install.sh
+```
+
+安装完成后 `.venv` 就在项目根目录：
+
+- 激活虚拟环境：Windows `".venv\Scripts\activate.bat"`；macOS/Linux `source .venv/bin/activate`
+- 不激活也可以，直接用 `.venv` 里的 Python 启动：
+  Windows `".venv\Scripts\python.exe" backend\run.py`；
+  macOS/Linux `./.venv/bin/python backend/run.py`
+
+> 需要 Python 3.10+。若提示找不到 Python，请安装时勾选「Add python.exe to PATH」后重开终端；
+> Linux 上建虚拟环境报错时，先装 `python3-venv`。项目路径含空格也能正常工作（脚本已处理引号）。
+
+`start.bat` / `start.sh` 会优先使用根目录 `.venv` 里的 Python；没有 `.venv` 时才回退到系统 Python
+（并在首次运行时自动装依赖）。推荐先运行上面的安装脚本，启动即走隔离环境。
+
+### 2. 启动服务
+
+#### Windows
 
 在 PowerShell 里执行（或直接在文件管理器里双击 `start.bat`）：
 
 ```bat
-.\start.bat                       :: 默认 8000 端口
+.\start.bat                       :: 默认 8730 端口
 .\start.bat --port 8010           :: 指定主服务端口（避免与其它项目冲突）
 .\start.bat --mock                :: 无 Key 体验：同时启动主服务 + Mock 模型服务
 .\start.bat --mock --port 8010    :: 参数可任意组合
@@ -43,17 +77,19 @@
 
 > 也兼容环境变量：`set PORT=8010 && start.bat`；命令行参数优先级高于环境变量。
 
-脚本会自动定位 Python、检查依赖（首次运行会 `pip install -r backend/requirements.txt`）。
+脚本会自动定位 Python（优先根目录 `.venv`，没有则用系统 Python）并检查依赖：用 `.venv` 时会逐个核对依赖，
+缺包会列出具体包名并提示先运行 `install.bat` / `install.sh`；用系统 Python 时缺依赖会自动 `pip install -r backend/requirements.txt`。
+主服务就绪后自动打开浏览器。
 
 > **注意**：PowerShell / CMD 原生没有 `bash`，直接敲 `bash start.sh` 或 `start.sh` 会报
 > "无法将 bash 项识别为 cmdlet"。请用 `start.bat`。若你装了 Git Bash，也可以
 > `& "C:\Program Files\Git\bin\bash.exe" start.sh`。
 
-### macOS / Linux
+#### macOS / Linux
 
 ```bash
 chmod +x start.sh               # 首次需要
-./start.sh                      # 默认 8000 端口
+./start.sh                      # 默认 8730 端口
 ./start.sh --port 8010          # 指定主服务端口
 ./start.sh --mock               # 无 Key 体验模式
 ./start.sh --mock --port 8010   # 参数可任意组合
@@ -64,7 +100,7 @@ chmod +x start.sh               # 首次需要
 
 ### 打开界面
 
-浏览器访问 **http://localhost:8000** （若用 `--port` 指定了端口，换成对应端口）。
+启动主服务后会**自动打开浏览器**进入主页（服务就绪需要几秒）；也可以手动访问 **http://localhost:8730** （若用 `--port` 指定了端口，换成对应端口）。`--mock-only` 模式只是模型接口、没有网页，不会打开浏览器。
 
 ### 无 Key 体验（Mock 模式）
 
@@ -93,8 +129,38 @@ chmod +x start.sh               # 首次需要
 > 三个 LLM 的取舍：`THUDM/GLM-4-9B-0414` 是**非推理模型**，响应最快、最省 token，
 > 适合默认使用；`DeepSeek-R1-0528-Qwen3-8B` 与 `Qwen/Qwen3-8B` 是**推理模型**，
 > 会先输出一段思考链（实测简单问题也要 200～300 tokens），首字延迟明显更高。
-> 图谱抽取这类要 JSON 输出的任务，思考链容易挤占 `max_tokens` 导致结果为空，
-> 建议保持默认模型。
+>
+> **推理模型不再需要回避**：回答生成被 `max_tokens` 截断时，后端会自动带着已写内容
+> 续写下一轮（「自动续写轮数」默认 4），思考链烧光预算也能在下一轮拿到新预算继续产出正文。
+> 图谱抽取这类要 JSON 输出的任务仍建议用非推理模型，因为截断的 JSON 续写效果差。
+
+### 接入大上下文 / 推理模型 API（1M 窗口等）
+
+填好 Base URL 与 API Key 后，在「模型设置 → 对话模型」点 **「探测模型」**：后端会调用
+`GET {Base URL}/models` 拉回模型列表做成下拉菜单，并把每个模型的**原生上下文窗口**一起读出来
+（兼容 OpenRouter `top_provider.context_length`、vLLM `max_model_len`、
+LM Studio `max_context_length`、Gemini `input_token_limit`、Ollama 原生 `/api/show`）。
+接口不返回时按模型名推测，界面上会标注「推测值，可手改」。
+
+选中模型后，以下几项都跟随原生能力自动调整，不再写死 4096 / 6000 字：
+
+| 设置项 | 行为 |
+|---|---|
+| 单次回答最大生成 token 数 | 勾选「自动」时：优先用服务商报告的输出上限，否则取上下文窗口的 1/4（夹在 2048~65536），1M 窗口可拿到 65536。手动填 0 仍表示「不传该字段」 |
+| 参考资料篇幅预算 | 按窗口的 45% 换算（6000 字起步，最多 40 万字） |
+| 引用条数（Top K） | 勾选「按模型原生上下文窗口扩容检索」时，每 32K 窗口 +1 条（1M 窗口约 30 条，上限 40），窗口未知或 ≤32K 时完全按手填值 |
+| 上下文用量 | 每条回答底部的用量行会显示 `上下文 12.3K/1M（1%）` |
+
+**思考深度**可手动调节（「不干预 / 关闭 / 极简 / 低 / 中 / 高」），并自动翻译成当前服务商认的参数：
+
+- OpenAI `o1/o3/o4/gpt-5`、Gemini OpenAI 兼容层 → `reasoning_effort`
+- OpenRouter → `reasoning: {effort}`（关闭时 `{enabled:false}`）
+- Qwen3（含硅基流动、DashScope）→ `enable_thinking` + `thinking_budget`
+- Anthropic 兼容层 → `thinking: {type, budget_tokens}`（会自动把 `max_tokens` 抬到预算之上）
+
+「思考参数口径」可手动锁定；默认「自动识别」在认不出服务商时**不发任何参数**，
+若服务端仍因未知字段返回 400，后端会自动去掉思考参数重试一次，不会让整轮问答失败。
+对话页工具栏的「思考深度」只覆盖本次请求，不改动设置。图谱抽取等 JSON 任务固定关闭思考。
 
 API Key 申请：https://cloud.siliconflow.cn/account/ak
 在「模型设置」页选「硅基流动（免费额度，推荐）」预设 → 填入 Key → 保存 → 点「测试」。
@@ -117,9 +183,22 @@ ollama serve                    # 默认端口 11434
 > Qwen3 是推理模型，默认会先输出思考链，首字较慢；想更快可改用列表里的 `qwen2.5:7b`。
 > 本地 Rerank 可用 `ollama pull qwen2.5-reranker` 或直接关闭重排开关。
 
-### 3. 自定义端点
+### 3. llama.cpp / LM Studio 本地服务器
 
-任何 OpenAI 兼容服务（vLLM / LM Studio / One-API / 其它云厂商）都能接入：
+「模型设置」页直接选对应预设，Base URL 会自动填好：
+
+| 预设 | 默认 Base URL | 启动方式 |
+|---|---|---|
+| llama.cpp（llama-server） | `http://localhost:8080/v1` | `llama-server -m 模型.gguf --port 8080`（向量检索需加 `--embeddings`） |
+| LM Studio | `http://localhost:1234/v1` | 「开发者」页启动服务器，或 `lms server start` |
+
+- 模型名填服务端 `GET /v1/models` 返回的 id；API Key 默认留空（启动时加了 `--api-key` 才需要填）。
+- 改过端口就改 Base URL，也可用环境变量 `LLAMA_CPP_BASE_URL` / `LM_STUDIO_BASE_URL` 覆盖（Ollama 对应 `OLLAMA_BASE_URL`）。
+- Embedding / 重排 / OCR 需要服务端确实加载了对应模型，否则这几项测试会失败。
+
+### 4. 自定义端点
+
+任何 OpenAI 兼容服务（vLLM / One-API / 其它云厂商）都能接入：
 填 Base URL + API Key + 模型名即可。
 
 ## 📖 使用流程
@@ -143,8 +222,8 @@ ollama serve                    # 默认端口 11434
 扫描件 PDF 是「图片型 PDF」——页面里没有可提取的文字层，`pypdf` 抽出来是空的，
 所以和对话模型无关：**不接 OCR，扫描件永远进不了知识库**。
 
-开启方式：**模型设置 → 文档 OCR → 启用 OCR**，选提供商预设（云端 / Ollama）后会自动带出
-Base URL 与模型名，点「测试」验证连通性。
+开启方式：**模型设置 → 文档 OCR → 启用 OCR**，选提供商预设（云端 / Ollama / llama.cpp / LM Studio）
+后会自动带出 Base URL，填好模型名后点「测试」验证连通性。
 
 **云端：硅基流动**（走 OpenAI 兼容的 `chat/completions` 多模态接口）
 
@@ -233,6 +312,8 @@ ollama pull richardyoung/unlimited-ocr
 
 ```
 rag-graph-qa/
+├── install.bat             # 依赖安装（Windows，创建根目录 .venv）
+├── install.sh              # 依赖安装（macOS / Linux，创建根目录 .venv）
 ├── start.sh                # 一键启动（macOS / Linux）
 ├── start.bat               # 一键启动（Windows）
 ├── mock_server.py          # Mock OpenAI 兼容服务（无 Key 体验）
@@ -258,7 +339,9 @@ rag-graph-qa/
 │   └── static/             # app.js / style.css / echarts.min.js
 ├── docs/
 │   └── cognee-gap-analysis.md  # 与 Cognee 的能力差距 & 演进方案
-└── demo_docs/              # 示例文档
+├── demo_docs/              # 示例文档
+├── .venv/                  # 虚拟环境（install 脚本创建，已在 .gitignore 中忽略）
+└── LICENSE                 # GNU AGPL-3.0 完整协议文本
 ```
 
 ## ✅ 运行测试
@@ -270,6 +353,9 @@ cd backend && python3 -m pytest tests -q
 
 测试使用临时数据目录（`RAG_DATA_DIR`），不会污染 `backend/data/`；模型端点被置空，
 所有用例不依赖外部模型服务。
+
+> 用根目录 `.venv` 时可改为 `.venv\Scripts\python -m pytest backend/tests -q`
+> （Windows）或 `./.venv/bin/python -m pytest backend/tests -q`（macOS / Linux）。
 
 ## ❓ 常见问题
 
@@ -299,8 +385,8 @@ cd backend && python3 -m pytest tests -q
 **Q: 如何重置全部数据？**
 停止服务后删除 `backend/data/` 目录即可。
 
-**Q: 终端显示 `http://0.0.0.0:8000` 打不开？**
-`0.0.0.0` 是服务器绑定地址，浏览器请访问 **http://localhost:8000** 。默认仅监听本机（127.0.0.1）；如需局域网/远程访问，启动时加参数：`python backend/run.py --host 0.0.0.0`。
+**Q: 终端显示 `http://0.0.0.0:8730` 打不开？**
+`0.0.0.0` 是服务器绑定地址，浏览器请访问 **http://localhost:8730** 。默认仅监听本机（127.0.0.1）；如需局域网/远程访问，启动时加参数：`python backend/run.py --host 0.0.0.0`。
 
 **Q: 公网/多人使用时响应慢？**
 内置服务没开 gzip（开了会把 SSE 流式回答缓冲成一次性输出）。生产建议前置 Nginx 开压缩，
@@ -324,16 +410,32 @@ PowerShell / CMD 不带 bash。请改用 `.\start.bat`（等价功能），或�
 
 **Q: `start.bat` 提示 Python not found？**
 Python 未加入 PATH。重新安装 Python 并勾选 "Add Python to PATH"，或改用 `py` 启动器，脚本会自动尝试。
+若项目根目录已有 `.venv`（`install.bat` 创建），脚本会直接使用它，无需系统 Python 在 PATH 中。
 
 **Q: 启动报 `[Errno 10048] error while attempting to bind on address` / 端口已被占用？**
-不是代码问题，是 8000 端口上已有一个实例在跑（多半是上一次没关掉的窗口）。先用浏览器打开
-http://127.0.0.1:8000 ，能打开就说明旧实例还在正常服务，直接用即可。要跑新实例，先结束旧进程：
+不是代码问题，是 8730 端口上已有一个实例在跑（多半是上一次没关掉的窗口）。先用浏览器打开
+http://127.0.0.1:8730 ，能打开就说明旧实例还在正常服务，直接用即可。要跑新实例，先结束旧进程：
 
 ```bat
-netstat -ano | findstr :8000
+netstat -ano | findstr :8730
 taskkill /PID <上面查到的PID> /F
 ```
 
 或者换个端口启动：`.\start.bat --port 8010`（macOS / Linux：`./start.sh --port 8010`）。
 也可继续用环境变量：`set PORT=8010 && start.bat` / `PORT=8010 ./start.sh`。
 `start.bat` / `start.sh` 现在会先检测端口，被占用时直接给出提示，不再抛异常堆栈。
+
+## 📄 开源协议
+
+本项目采用 **GNU Affero General Public License v3.0（AGPL-3.0）** 发布，
+完整协议文本见根目录 [LICENSE](LICENSE)。
+
+采用 AGPL-3.0 的原因：本项目使用 **PyMuPDF** 渲染 PDF 页面与提取文本（扫描件 OCR 管线依赖它），
+PyMuPDF 以 AGPL-3.0 授权，因此整个项目按 AGPL-3.0 分发。AGPL-3.0 的关键义务：
+
+- 分发本软件（含修改版）时，必须提供完整的对应源代码，并保留相同的 AGPL-3.0 授权；
+- **通过网络向用户提供服务**也视为分发：需要让使用者能够获取源代码（协议第 13 条）；
+- 本软件按「不提供担保」发布，详见协议第 15、16 条。
+
+如需闭源商用或其它授权方式，请自行向 Artifex 取得 PyMuPDF 商业授权，或替换掉该依赖。
+

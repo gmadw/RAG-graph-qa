@@ -1,4 +1,5 @@
 """知识图谱：LLM 实体关系抽取、入库合并、查询时的实体链接与子图检索。"""
+import asyncio
 import itertools
 import json
 
@@ -112,33 +113,63 @@ async def build_graph_for_doc(doc_id: int, force: bool = False) -> int:
 
     force=False（默认）：跳过已抽取过的 chunk，实现图谱增量构建；
     force=True：先清空该文档旧图谱再全量重建。
+
+    chunk 级 LLM 抽取用 Semaphore 限流并发；实体归并与关系写入各用一次事务，
+    取代原先「每条三元组 2 次实体解析 + 1 次 commit」的 N 次 fsync。
     """
     if force:
         db.clear_doc_relations(doc_id)  # 先清理旧数据，防止重建叠加
     conn = db.get_conn()
     prompt = build_extract_prompt()  # 每次构建只生成一次（可能含自定义本体）
+    gcfg = get_settings().get("graph", {}) or {}
+    max_chunks = max(1, int(gcfg.get("max_chunks_per_run") or 500))
+    concurrency = max(1, min(int(gcfg.get("extract_concurrency") or 4), 16))
     rows = conn.execute(
-        "SELECT id, text FROM chunks WHERE doc_id=? ORDER BY chunk_index", (doc_id,)
+        "SELECT id, text FROM chunks WHERE doc_id=? ORDER BY chunk_index LIMIT ?",
+        (doc_id, max_chunks),
     ).fetchall()
     done_ids = db.processed_chunk_ids(doc_id)
-    total = 0
-    for r in rows:
-        chunk_id, text = r["id"], r["text"]
-        if len(text) < 20 or chunk_id in done_ids:
-            continue
-        try:
+    todo = [(r["id"], r["text"]) for r in rows
+            if len(r["text"]) >= 20 and r["id"] not in done_ids]
+    if not todo:
+        return 0
+
+    sem = asyncio.Semaphore(concurrency)
+
+    async def extract_one(chunk_id, text):
+        async with sem:
             raw = await llm_json(
-                [{"role": "user", "content": prompt + text}],
-                max_tokens=1500,
+                [{"role": "user", "content": prompt + text}], max_tokens=1500
             )
-        except ProviderError:
-            raise
-        for t in _norm_triples(raw):
-            hid = await resolve_entity(t["head"], t["head_type"])
-            tid = await resolve_entity(t["tail"], t["tail_type"])
-            db.insert_relation(hid, tid, t["relation"], chunk_id, doc_id)
-            total += 1
-    return total
+            return chunk_id, _norm_triples(raw)
+
+    results = await asyncio.gather(
+        *(extract_one(c, t) for c, t in todo), return_exceptions=True
+    )
+    errors = [r for r in results if isinstance(r, BaseException)]
+    if len(errors) == len(results):
+        raise errors[0]  # 全部失败才抛出，单个 chunk 失败不拖累整份文档
+    triples = []
+    for r in results:
+        if isinstance(r, BaseException):
+            continue
+        chunk_id, ts = r
+        triples.extend((chunk_id, t) for t in ts)
+    if not triples:
+        return 0
+
+    entries = []
+    for _, t in triples:
+        entries.append((t["head"], t["head_type"]))
+        entries.append((t["tail"], t["tail_type"]))
+    id_map = db.resolve_entities_bulk(entries)
+    items = []
+    for chunk_id, t in triples:
+        hid = id_map.get(t["head"].strip().lower())
+        tid = id_map.get(t["tail"].strip().lower())
+        if hid and tid:
+            items.append((hid, tid, t["relation"], chunk_id, doc_id, "extracted"))
+    return db.insert_relations_bulk(items)
 
 
 async def detect_aliases_for_doc(doc_id: int) -> int:
@@ -180,6 +211,7 @@ async def detect_aliases_for_doc(doc_id: int) -> int:
 async def describe_entities_for_doc(doc_id: int, limit: int = 60) -> int:
     """为文档相关且暂无描述的实体批量生成 LLM 描述。返回更新数量。"""
     conn = db.get_conn()
+    kb_id = (db.get_document(doc_id) or {}).get("kb_id")
     ids = db.doc_entity_ids(doc_id, limit=limit)
     todo = []
     for eid in ids:
@@ -195,7 +227,8 @@ async def describe_entities_for_doc(doc_id: int, limit: int = 60) -> int:
     for i in range(0, len(todo), batch):
         part = todo[i : i + batch]
         payload = [
-            {"name": e["name"], "type": e["type"], "texts": db.entity_evidence(e["id"], limit=3)}
+            {"name": e["name"], "type": e["type"],
+             "texts": db.entity_evidence(e["id"], limit=3, kb_id=kb_id)}
             for e in part
         ]
         try:
@@ -294,8 +327,9 @@ async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = N
     for hop in range(max(1, min(hops, 3))):
         if not frontier:
             break
-        marks = ",".join("?" * len(frontier))
-        ids = tuple(frontier.keys())
+        # head/tail 各一组 IN，绑定变量是 2N；显式截断避免稠密图撞 999 上限。
+        ids = tuple(sorted(frontier.keys())[:db.MAX_GRAPH_ENTITIES])
+        marks = ",".join("?" * len(ids))
         if kb_id is None:
             rows = conn.execute(
                 f"SELECT head_id, tail_id, relation, chunk_id, kind FROM relations "
@@ -309,6 +343,19 @@ async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = N
                 f"AND doc_id IN {kb_doc_sub} LIMIT 400",
                 ids + ids + (kb_id,),
             ).fetchall()
+        # 一次批量取回本跳新出现的实体详情，取代「每条边 2 次 SELECT」的 N+1
+        new_ids = {
+            eid for r in rows for eid in (r["head_id"], r["tail_id"])
+            if eid is not None and eid not in visited and eid not in name_cache
+        }
+        detail = {}
+        for part in db.in_batches(list(new_ids), 400):
+            m2 = ",".join("?" * len(part))
+            for d in conn.execute(
+                f"SELECT id,name,type FROM entities WHERE id IN ({m2})", tuple(part)
+            ).fetchall():
+                detail[d["id"]] = dict(d)
+                name_cache[d["id"]] = d["name"]
         next_frontier = {}
         for r in rows:
             edges.append({
@@ -317,12 +364,11 @@ async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = N
                 "kind": r["kind"] if "kind" in r.keys() else "extracted",
             })
             for eid in (r["head_id"], r["tail_id"]):
-                if eid not in visited:
-                    row = conn.execute("SELECT id,name,type FROM entities WHERE id=?", (eid,)).fetchone()
+                if eid is not None and eid not in visited:
+                    row = detail.get(eid)
                     if row:
-                        next_frontier[eid] = dict(row)
+                        next_frontier[eid] = row
                         visited.add(eid)
-                        name_cache.setdefault(eid, row["name"])
             h, t = ent_name(r["head_id"]), ent_name(r["tail_id"])
             if h and t:
                 triple_txt = f"{h} --{r['relation']}--> {t}"
@@ -340,14 +386,16 @@ async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = N
     for e in ents:
         names = [e["name"]] + db.entity_aliases_list(e["id"])
         for nm in names:
+            needle = f"%{db.like_escape(nm)}%"
             if kb_id is None:
                 rows = conn.execute(
-                    "SELECT id FROM chunks WHERE text LIKE ? LIMIT 20", (f"%{nm}%",)
+                    "SELECT id FROM chunks WHERE text LIKE ? ESCAPE '\\' LIMIT 20", (needle,)
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    f"SELECT id FROM chunks WHERE text LIKE ? AND doc_id IN {kb_doc_sub} LIMIT 20",
-                    (f"%{nm}%", kb_id),
+                    f"SELECT id FROM chunks WHERE text LIKE ? ESCAPE '\\' "
+                    f"AND doc_id IN {kb_doc_sub} LIMIT 20",
+                    (needle, kb_id),
                 ).fetchall()
             for r in rows:
                 chunk_score[r["id"]] = chunk_score.get(r["id"], 0.0) + 0.6
@@ -469,7 +517,7 @@ async def complete_graph_for_doc(doc_id: int, max_new: int = 20) -> int:
     if not isinstance(raw, list):
         return 0
 
-    added = 0
+    pending = []
     for item in raw:
         if not isinstance(item, dict):
             continue
@@ -479,11 +527,10 @@ async def complete_graph_for_doc(doc_id: int, max_new: int = 20) -> int:
         hid, tid = db.find_entity_by_name(h), db.find_entity_by_name(t)
         if not hid or not tid or hid == tid or db.relation_exists(hid, tid, rel):
             continue
-        db.insert_relation(hid, tid, rel[:40], None, doc_id, inferred=1)
-        added += 1
-        if added >= max_new:
+        pending.append((hid, tid, rel[:40], None, doc_id, "inferred"))
+        if len(pending) >= max_new:
             break
-    return added
+    return db.insert_relations_bulk(pending, inferred=1)
 
 
 async def complete_subgraph(query: str, triples: list):

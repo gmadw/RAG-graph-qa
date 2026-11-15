@@ -261,7 +261,7 @@ async def process_document(doc_id: int, build_graph: bool = None):
         db.reset_document_for_reprocess(doc_id)
         db.update_document(doc_id, status="processing", stage="解析文档", error="")
 
-        path = db.UPLOAD_DIR / f"{doc_id}_{Path(doc['filename']).name}"
+        path = db.resolve_document_path(doc)
 
         def on_progress(done, total):
             db.update_document(doc_id, stage=f"OCR 识别 {done}/{total} 页")
@@ -279,6 +279,10 @@ async def process_document(doc_id: int, build_graph: bool = None):
             note_info = notes.sync_note(doc_id, path, text, body=body, source_name=doc["filename"])
 
         chunks = chunk_text(body)
+        # 兜底：页面级清洗（OCR 出口）漏掉的复读幻觉（'.1.1.1…'、'麻麻麻…'）到
+        # 分块这一步整体丢弃——这种块只会污染向量与引用，没有任何检索价值。
+        from .providers import is_degenerate_text
+        chunks = [c for c in chunks if not is_degenerate_text(c)]
         if not chunks:
             db.update_document(doc_id, status="error", stage="", error="未能从文档中提取到文本")
             return

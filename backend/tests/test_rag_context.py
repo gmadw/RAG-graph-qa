@@ -31,10 +31,12 @@ def test_build_context_includes_triples_and_notes():
 
 def test_build_context_truncates_chunks_by_budget():
     ctx = rag.build_context([_chunk("长" * 500), _chunk("短", cid=2)], {"triples": []}, max_chars=300)
-    # 第一个分块被截到预算内，第二个不再进入上下文
+    # 第一个分块被截到预算内；第二个正文不进上下文，但保留编号占位，
+    # 否则 refs 里的 [2] 在正文中没有对应条目，模型会引用错位。
     assert "[1]" in ctx
-    assert "[2]" not in ctx
-    assert len(ctx) <= 320
+    assert "短" not in ctx
+    assert "[2] （该段因上下文篇幅限制未纳入）" in ctx
+    assert len(ctx) <= 360
 
 
 def test_build_context_handles_missing_graph_ctx():
