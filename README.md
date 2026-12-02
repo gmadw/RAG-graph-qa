@@ -114,11 +114,11 @@ chmod +x start.sh               # 首次需要
 
 ### 1. 硅基流动 SiliconFlow（推荐，一套配齐）
 
-注册 **https://cloud.siliconflow.cn** 创建API Key，且以下模型**长期免费**：
+注册 **https://cloud.siliconflow.cn/i/tj7ZFZnQ** 创建API Key，且以下模型**长期免费**：
 
 | 用途 | 模型 | 费用 |
 |---|---|---|
-| LLM | `THUDM/GLM-4-9B-0414`（默认）、`deepseek-ai/DeepSeek-R1-0528-Qwen3-8B`、`Qwen/Qwen3-8B` | 免费 |
+| LLM | `THUDM/GLM-4-9B-0414`（默认）、`Qwen/Qwen3-30B-A3B-Instruct-2507 (I: 0.7/M, O: 2.8/M)`、`Qwen/Qwen3-8B` | 免费 |
 | Embedding | `BAAI/bge-m3` | 免费 |
 | Rerank | `BAAI/bge-reranker-v2-m3` | 免费 |
 | OCR（可选） | `PaddlePaddle/PaddleOCR-VL-1.5`、`deepseek-ai/DeepSeek-OCR`（本地 Ollama 可用 `glm-ocr`） | 免费 |
@@ -127,7 +127,7 @@ chmod +x start.sh               # 首次需要
 > Key 填一次即可（其余节留空会自动复用同提供商的 Key）。
 >
 > 三个 LLM 的取舍：`THUDM/GLM-4-9B-0414` 是**非推理模型**，响应最快、最省 token，
-> 适合默认使用；`DeepSeek-R1-0528-Qwen3-8B` 与 `Qwen/Qwen3-8B` 是**推理模型**，
+> 适合默认使用；`Qwen/Qwen3-30B-A3B-Instruct-2507 (I: 0.7/M, O: 2.8/M)` 与 `Qwen/Qwen3-8B` 是**推理模型**，
 > 会先输出一段思考链（实测简单问题也要 200～300 tokens），首字延迟明显更高。
 >
 > **推理模型不再需要回避**：回答生成被 `max_tokens` 截断时，后端会自动带着已写内容

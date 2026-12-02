@@ -36,13 +36,45 @@ def test_normalize_vllm_and_lmstudio_style():
 
 
 def test_normalize_falls_back_to_hint_and_marks_it():
-    """接口不给窗口时按模型名推测，并标明是推测值（界面上会提示可手改）。"""
+    """接口不给窗口时只对明确型号推测；同族不同版本不能统一猜成 128K。"""
     m = providers.normalize_model_entry({"id": "gemini-2.5-pro"})
     assert m["context_length"] == 1000000
     assert m["context_source"] == "hint"
     unknown = providers.normalize_model_entry({"id": "some-private-model"})
     assert unknown["context_length"] == 0
     assert unknown["context_source"] == ""
+
+
+def test_context_hints_do_not_guess_whole_model_families():
+    cases = {
+        "deepseek-ai/DeepSeek-V3": 0,
+        "deepseek-r1": 0,
+        "Qwen/Qwen3-32B": 0,
+        "qwen3-235b-a22b": 0,
+        "qwq-32b": 0,
+        "llama-3.3-70b-versatile": 0,
+        "gemini-2.5-pro": 1_000_000,
+        "google/gemini-2.5-flash": 1_000_000,
+        "llama-4-scout-17b-16e-instruct": 10_000_000,
+        "llama-4-maverick-17b-128e-instruct": 1_000_000,
+        "gpt-4o-mini": 128_000,
+        "o1": 200_000,
+        "o1-mini": 128_000,
+        "o3": 200_000,
+        "o4-mini": 200_000,
+        "gpt-5": 400_000,
+        "gpt-5-chat-latest": 128_000,
+        "my-qwen3-custom": 0,
+        "notgpt-4o": 0,
+    }
+    for model_id, expected in cases.items():
+        assert providers.known_context_length(model_id) == expected, model_id
+
+
+def test_api_context_always_wins_over_name_hint():
+    m = providers.normalize_model_entry({"id": "qwen3-32b", "max_model_len": 32768})
+    assert m["context_length"] == 32768
+    assert m["context_source"] == "api"
 
 
 def test_normalize_rejects_empty_and_string_entries():

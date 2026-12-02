@@ -174,6 +174,7 @@
       </div>
       <div id="graph-container">
         <div id="graph-chart"></div>
+        <div class="graph-legend" id="graph-legend" role="group" aria-label="实体分类图例"></div>
         <div class="graph-tools">
           <input id="graph-search" placeholder="搜索实体，回车过滤子图…">
           <button class="small" id="graph-refresh">刷新</button>
@@ -459,6 +460,9 @@
   </div>
 </div>
 
+<!-- 离线 Markdown 渲染与 HTML 清洗（版本随源码固定，不依赖 CDN） -->
+<script src="/static/marked.umd.js" defer></script>
+<script src="/static/purify.min.js" defer></script>
 <!-- echarts（约 1MB）按需加载：仅在首次进入「知识图谱」视图时由 app.js 动态注入 -->
 <script src="/static/app.js" defer></script>
 </body>

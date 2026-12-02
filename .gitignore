@@ -11,6 +11,7 @@ __pycache__/
 .impeccable/
 .screenshots/
 .workbuddy/
+.acl-recovery/
 venv/
 env/
 .env

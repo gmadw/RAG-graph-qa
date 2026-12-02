@@ -212,25 +212,64 @@ _OUT_KEYS = (
 )
 _NESTED_KEYS = ("top_provider", "limits", "capabilities", "meta", "details", "config", "model_info")
 
-# 只收录区间非常确定的家族，命中不了就当未知——宁可不猜，也不要给出误导性的窗口值。
-# 「推测值」在界面上会标注，用户可以手改。
+# 只对文档明确、版本口径稳定的型号做保守推测。不能按 deepseek/qwen/o3 等
+# 整个家族猜容量：同一家族不同版本的窗口差异很大（如 Qwen 从 32K 到 1M），
+# 一律标成 128K 会直接误导检索预算与生成长度。未命中时保持 0（未知），
+# 由用户在设置里按服务商实际限额填写。
+# key 会匹配版本后缀（日期、preview、mini 等），但不会匹配其它前缀。
 _KNOWN_CONTEXT = (
-    (("gemini-1.5", "gemini-2", "gemini-3", "gemini-exp"), 1_000_000),
-    (("llama-4", "llama4"), 1_000_000),
-    (("claude",), 200_000),
+    (("gemini-1.5-pro", "gemini-1.5-flash", "gemini-2.0-flash",
+      "gemini-2.5-pro", "gemini-2.5-flash", "gemini-3-pro", "gemini-3-flash"), 1_000_000),
+    (("llama-4-scout",), 10_000_000),
+    (("llama-4-maverick",), 1_000_000),
+    (("claude-3-opus", "claude-3-5-sonnet", "claude-3-7-sonnet",
+      "claude-sonnet-4", "claude-opus-4", "claude-haiku-4"), 200_000),
     (("gpt-4.1",), 1_000_000),
-    (("gpt-4o", "gpt-4-turbo", "o1", "o3", "o4", "gpt-5"), 128_000),
-    (("deepseek",), 128_000),
-    (("qwen", "qwq"), 128_000),
+    (("gpt-4o", "gpt-4-turbo", "o1-preview", "o1-mini", "gpt-5-chat"), 128_000),
+    (("o1", "o3", "o4-mini"), 200_000),
+    (("gpt-5",), 400_000),
 )
 
 
 def known_context_length(model_id: str) -> int:
     m = (model_id or "").strip().lower()
+    # OpenAI 兼容服务常在 ID 前加厂商标识，如 openai/gpt-4o、models/gemini-2.5-pro。
+    m = m.rsplit("/", 1)[-1]
     for keys, ctx in _KNOWN_CONTEXT:
-        if any(k in m for k in keys):
-            return ctx
+        for key in keys:
+            if m == key or m.startswith(key + "-"):
+                return ctx
     return 0
+
+
+# OpenAI 兼容的 /models 通常只有 id，没有统一的任务类型字段。按常见厂商的
+# 命名约定分类；非对话类型识别不出时宁可排除，也不能把全部模型塞进四个下拉框。
+_MODEL_KIND_PATTERNS = (
+    ("embedding", re.compile(
+        r"embed|embedding|(?:^|[/_.:-])bge-(?:m3|large|small|base)|"
+        r"(?:^|[/_.:-])gte[-_.:]|(?:^|[/_.:-])e5[-_.:]|"
+        r"(?:^|[/_.:-])bce[-_.:]", re.I)),
+    ("rerank", re.compile(r"re[-_.]?rank", re.I)),
+    ("ocr", re.compile(
+        r"(?:^|[/_.:-])ocr(?:$|[-_.:])|paddleocr|"
+        r"(?:minicpm-v|qwen[\d.]*vl|qwen-vl|qwen[\d.-]*-vl|got-ocr|dots\.ocr)", re.I)),
+)
+
+
+def model_kind(model_id: str) -> str:
+    """返回 embedding / rerank / ocr / llm；未知名称按对话模型处理。"""
+    m = (model_id or "").strip().lower()
+    for kind, pattern in _MODEL_KIND_PATTERNS:
+        if pattern.search(m):
+            return kind
+    return "llm"
+
+
+def filter_models_by_section(models: list, section: str) -> list:
+    """只保留该配置节可用的模型；llm 接收未识别为专用类型的其余模型。"""
+    if section == "llm":
+        return [m for m in models if model_kind(m.get("id", "")) == "llm"]
+    return [m for m in models if model_kind(m.get("id", "")) == section]
 
 
 def _pick_int(d: dict, keys) -> int:
@@ -340,11 +379,20 @@ async def list_models(section: str = "llm") -> dict:
             continue
         seen.add(m["id"])
         models.append(m)
+    discovered_count = len(models)
+    models = filter_models_by_section(models, section)
+    # Ollama 的列表不带上下文字段；只补该类型实际可选的模型，避免浪费探测时间。
     if models and all(not m["context_length"] for m in models):
         await _fill_ollama_context(conf["base_url"], models)
     if not models:
-        raise ProviderError("接口没有返回任何模型：确认 Base URL 指向 OpenAI 兼容服务的 /v1，或手动填写模型名")
-    return {"ok": True, "models": models, "count": len(models)}
+        if not discovered_count:
+            raise ProviderError("接口没有返回任何模型：确认 Base URL 指向 OpenAI 兼容服务的 /v1，或手动填写模型名")
+        raise ProviderError(
+            f"接口返回了 {discovered_count} 个模型，但未识别出可用的{section}模型；"
+            "可手动填写模型名，或确认服务商是否支持该模型类型"
+        )
+    return {"ok": True, "models": models, "count": len(models),
+            "discovered_count": discovered_count}
 
 
 # ---------------- 思考深度（reasoning effort / thinking budget） ----------------
@@ -1241,3 +1289,22 @@ async def test_section(section: str) -> dict:
     except ProviderError as e:
         return {"ok": False, "detail": str(e)}
     return {"ok": False, "detail": "未知配置节"}
+
+# >>> fast-anything: app.providers.clean_ocr_text >>>
+# Uses the verified Rust port. FAST_ANYTHING_DISABLE=1 runs the Python above instead.
+# Undo with:  fast-anything disable app.providers.clean_ocr_text
+def _fast_anything_load():
+    import os, sys
+    if os.environ.get("FAST_ANYTHING_DISABLE"):
+        return None
+    lib = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.fast/lib"))
+    if lib not in sys.path:
+        sys.path.append(lib)
+    try:
+        from fa_app_providers_clean_ocr_text import clean_ocr_text
+    except ImportError:
+        return None
+    return clean_ocr_text
+clean_ocr_text = _fast_anything_load() or clean_ocr_text
+del _fast_anything_load
+# <<< fast-anything: app.providers.clean_ocr_text <<<

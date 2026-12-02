@@ -13,9 +13,13 @@ PRESETS = {
         "llm_model": "THUDM/GLM-4-9B-0414",
         "llm_models": [
             "THUDM/GLM-4-9B-0414",                 # 非推理，最快最省，默认
-            "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",  # 推理模型，复杂问题更强，较慢
-            "Qwen/Qwen3-8B",                       # 推理模型，中文能力好，较慢
+            "Qwen/Qwen3-30B-A3B-Instruct-2507",  # 非推理模型，复杂问题更强
+            "Qwen/Qwen3-8B",                       # 推理模型，中文能力好
         ],
+        # 快速填入按钮的显示标注（模型 id → 名称后缀），不影响实际请求的模型 id
+        "llm_model_notes": {
+            "Qwen/Qwen3-30B-A3B-Instruct-2507": "(I: 0.7/M, O: 2.8/M)",
+        },
         "embed_model": "BAAI/bge-m3",
         "embed_models": ["BAAI/bge-m3", "netease-youdao/bce-embedding-base_v1"],
         "rerank_model": "BAAI/bge-reranker-v2-m3",
@@ -23,7 +27,7 @@ PRESETS = {
         "ocr_model": "PaddlePaddle/PaddleOCR-VL-1.5",
         "ocr_models": ["PaddlePaddle/PaddleOCR-VL-1.5", "deepseek-ai/DeepSeek-OCR"],
         "note": "注册 siliconflow.cn 创建 API Key；上列 LLM 与 bge 系列长期免费",
-        "key_url": "https://cloud.siliconflow.cn/account/ak",
+        "key_url": "https://cloud.siliconflow.cn/i/tj7ZFZnQ",
     },
     "ollama_local": {
         "label": "Ollama 本地部署（完全免费离线）",

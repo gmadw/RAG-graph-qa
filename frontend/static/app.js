@@ -413,23 +413,60 @@ function escapeHtml(s) {
     .replace(/'/g, "&#39;");
 }
 
-/* 极简 markdown 渲染 + [n] 引用转上标 */
+/* Markdown 渲染 + [n] 引用转上标。
+   marked / DOMPurify 均随项目本地打包，离线可用；模型输出先清洗再插入 DOM，
+   避免回答中的原始 HTML、事件属性或危险 URL 注入页面。 */
 function renderMd(text) {
-  let t = escapeHtml(text);
-  const codeBlocks = [];
-  t = t.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
-    codeBlocks.push(`<pre><code>${code}</code></pre>`);
-    return `\x00CB${codeBlocks.length - 1}\x00`;
+  const parsed = window.marked.parse(String(text || ""), {
+    gfm: true,
+    breaks: true,
   });
-  t = t.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  t = t.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
-  t = t.replace(/^### (.+)$/gm, "<h4>$1</h4>");
-  t = t.replace(/^## (.+)$/gm, "<h3>$1</h3>");
-  t = t.replace(/^\s*[-•] (.+)$/gm, "<li>$1</li>");
-  t = t.replace(/(<li>[\s\S]*?<\/li>)(?!\s*<li>)/g, "<ul>$1</ul>");
-  t = t.replace(/\[(\d{1,2})\]/g, '<sup class="cite" data-n="$1">[$1]</sup>');
-  t = t.replace(/\x00CB(\d+)\x00/g, (_, i) => codeBlocks[+i]);
-  return t;
+  const clean = window.DOMPurify.sanitize(parsed, {
+    FORBID_TAGS: ["img", "style", "script", "iframe", "object", "embed", "form"],
+    FORBID_ATTR: ["style", "srcset"],
+  });
+  const template = document.createElement("template");
+  template.innerHTML = clean;
+
+  /* 只改写正文文本节点：代码、链接地址和已有标签属性里的 [1] 保持原样。 */
+  const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_TEXT);
+  const textNodes = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    const parent = node.parentElement;
+    if (!parent || !parent.closest("pre, code")) textNodes.push(node);
+  }
+  for (const node of textNodes) {
+    if (!/\[\d{1,2}\]/.test(node.nodeValue)) continue;
+    const fragment = document.createDocumentFragment();
+    let last = 0;
+    const re = /\[(\d{1,2})\]/g;
+    let match;
+    while ((match = re.exec(node.nodeValue))) {
+      fragment.append(document.createTextNode(node.nodeValue.slice(last, match.index)));
+      const sup = document.createElement("sup");
+      sup.className = "cite";
+      sup.dataset.n = match[1];
+      sup.textContent = `[${match[1]}]`;
+      fragment.appendChild(sup);
+      last = re.lastIndex;
+    }
+    fragment.append(document.createTextNode(node.nodeValue.slice(last)));
+    node.replaceWith(fragment);
+  }
+
+  /* 表格在窄屏可横向滚动；外链新标签打开，避免模型回答带走当前工作台。 */
+  template.content.querySelectorAll("table").forEach((table) => {
+    const wrapper = document.createElement("div");
+    wrapper.className = "markdown-table-scroll";
+    table.parentNode.insertBefore(wrapper, table);
+    wrapper.appendChild(table);
+  });
+  template.content.querySelectorAll("a[href]").forEach((link) => {
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+  });
+  return template.innerHTML;
 }
 
 /* ===== 模型速率与 token 用量 ===== */
@@ -506,7 +543,7 @@ function appendMsg(role, content = "", refs = null, msgId = null, createdAt = nu
     <div class="avatar">${avatar}</div>
     <div class="bubble">
       <div class="who"><span class="who-name">${role === "user" ? "你" : "知识库助手"}</span>${timeHtml}<button class="copy-btn" type="button" title="复制这段文本" aria-label="复制这段文本"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button></div>
-      <div class="content"></div>
+      <div class="content${role === "bot" ? " markdown-body" : ""}"></div>
       <div class="refs-panel" style="display:none"></div>
       <div class="usage-line" style="display:none"></div>
     </div>`;
@@ -1183,6 +1220,110 @@ async function handleFiles(files) {
 
 /* ================= 知识图谱 ================= */
 let graphInited = false;
+let graphData = null;
+
+// 前八色保留原有视觉锚点，后续分类使用区分度更高的色相；超过色板时按黄金角
+// 生成新色相，避免实体一多就重新循环几种颜色、不同分类看起来完全同色。
+const GRAPH_COLORS = [
+  "#4f8cff", "#3dd68c", "#e7c25f", "#f472b6", "#a78bfa", "#fb923c", "#2dd4bf", "#e879f9",
+  "#f87171", "#38bdf8", "#a3e635", "#c084fc", "#fbbf24", "#34d399", "#60a5fa", "#f0abfc",
+  "#d946ef", "#22d3ee", "#facc15", "#818cf8", "#4ade80", "#fb7185", "#e2e8f0", "#94a3b8",
+];
+function graphCategoryColor(index) {
+  if (index < GRAPH_COLORS.length) return GRAPH_COLORS[index];
+  const hue = Math.round((index * 137.508 + 18) % 360);
+  return `hsl(${hue} 72% 68%)`;
+}
+
+function renderGraphLegend() {
+  const box = $("#graph-legend");
+  const categories = graphData ? graphData.categories : [];
+  box.innerHTML = "";
+  categories.forEach((category, index) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.category = category.name;
+    button.setAttribute("aria-pressed", "true");
+    button.title = "悬停查看该分类；点击显示/隐藏";
+    const dot = document.createElement("span");
+    dot.className = "legend-dot";
+    dot.style.setProperty("--legend-color", graphCategoryColor(index));
+    button.append(dot, document.createTextNode(category.name));
+    button.addEventListener("mouseenter", () => highlightGraphCategory(category.name));
+    button.addEventListener("focus", () => highlightGraphCategory(category.name));
+    button.addEventListener("mouseleave", clearGraphHighlight);
+    button.addEventListener("blur", clearGraphHighlight);
+    button.addEventListener("click", () => {
+      graphChart.dispatchAction({ type: "legendToggleSelect", name: category.name });
+      const selected = graphChart.getOption().legend[0].selected || {};
+      button.setAttribute("aria-pressed", selected[category.name] === false ? "false" : "true");
+      highlightGraphCategory(category.name);
+    });
+    box.appendChild(button);
+  });
+}
+
+let graphUnfocusedSeries = null;
+function clearGraphHighlight() {
+  if (!graphChart || !graphUnfocusedSeries) return;
+  graphChart.dispatchAction({ type: "downplay", seriesIndex: 0 });
+  graphChart.setOption({ series: [graphUnfocusedSeries] });
+  graphUnfocusedSeries = null;
+}
+
+function highlightNodeNeighborhood(nodeName) {
+  if (!graphChart || !graphData) return;
+  const series = graphChart.getOption().series[0];
+  const nodes = series.data || [];
+  const links = series.links || [];
+  const keep = new Set([nodes.findIndex((n) => n.name === nodeName)].filter((i) => i >= 0));
+  const keepLinks = new Set();
+  links.forEach((link, i) => {
+    const source = nodes.findIndex((n) => n.name === link.source);
+    const target = nodes.findIndex((n) => n.name === link.target);
+    if (keep.has(source) || keep.has(target)) {
+      keep.add(source); keep.add(target); keepLinks.add(i);
+    }
+  });
+  keep.delete(-1);
+  applyGraphFocus(keep, keepLinks);
+}
+
+function applyGraphFocus(keep, keepLinks) {
+  const series = graphChart.getOption().series[0];
+  if (!graphUnfocusedSeries) graphUnfocusedSeries = JSON.parse(JSON.stringify({ data: series.data, links: series.links }));
+  const data = series.data.map((node, i) => ({
+    ...node,
+    itemStyle: { ...(node.itemStyle || {}), opacity: keep.has(i) ? 1 : 0.12 },
+    label: { ...(node.label || {}), opacity: keep.has(i) ? 1 : 0.15 },
+  }));
+  const links = series.links.map((link, i) => ({
+    ...link,
+    lineStyle: { ...(link.lineStyle || {}), opacity: keepLinks.has(i) ? 0.75 : 0.05 },
+  }));
+  graphChart.setOption({ series: [{ data, links }] });
+}
+
+function highlightGraphCategory(categoryName) {
+  if (!graphChart || !graphData) return;
+  const series = graphChart.getOption().series[0];
+  const categories = series.categories || [];
+  const categoryIndex = categories.findIndex((c) => c.name === categoryName);
+  if (categoryIndex < 0) return;
+  const selected = (graphChart.getOption().legend[0] || {}).selected || {};
+  const nodes = series.data || [];
+  const links = series.links || [];
+  const keep = new Set(nodes.map((n, i) => n.category === categoryIndex && selected[categoryName] !== false ? i : -1)
+    .filter((i) => i >= 0));
+  const keepNames = new Set(nodes.filter((_, i) => keep.has(i)).map((n) => n.name));
+  const keepLinks = new Set(links.map((l, i) => keepNames.has(l.source) && keepNames.has(l.target) ? i : -1)
+    .filter((i) => i >= 0));
+  if (selected[categoryName] === false || !keep.size) {
+    clearGraphHighlight();
+    return;
+  }
+  applyGraphFocus(keep, keepLinks);
+}
 
 /* ECharts（约 1MB）只有图谱视图用得到，首屏不加载：
    切到图谱视图时才注入 <script>，重复调用复用同一个加载 Promise。 */
@@ -1216,6 +1357,10 @@ async function initGraph() {
     graphChart.on("click", (params) => {
       if (params.dataType === "node") openEntity(params.data.id);
     });
+    graphChart.on("mouseover", (params) => {
+      if (params.dataType === "node") highlightNodeNeighborhood(params.name);
+    });
+    graphChart.on("mouseout", clearGraphHighlight);
     // resize 高频触发，每帧合并一次；直接调会强制同步重排
     let resizeRaf = 0;
     window.addEventListener("resize", () => {
@@ -1229,6 +1374,7 @@ async function initGraph() {
 
 async function refreshGraph(q = "") {
   if (!graphChart) return;  // 图表库尚未加载成功时（如 initGraph 失败），直接跳过渲染
+  clearGraphHighlight();
   const kbq = currentKbId != null ? "&kb_id=" + currentKbId : "";
   const [stats, data] = await Promise.all([
     api("/api/graph/stats" + (currentKbId != null ? "?kb_id=" + currentKbId : "")),
@@ -1238,12 +1384,15 @@ async function refreshGraph(q = "") {
     (stats.notes ? ` · 笔记 ${stats.notes} · 双链 ${stats.links}（未解析 ${stats.unresolved}）` : "") +
     (q ? ` · 筛选"${escapeHtml(q)}"` : "");
   if (!data.nodes.length) {
+    graphData = null;
+    renderGraphLegend();
     graphChart.clear();
     graphChart.setOption({
       title: { text: `知识库「${kbNameOf(currentKbId)}」暂无图谱数据：请先在「文档库」上传文档（会自动构建），或点击「建图谱」`, left: "center", top: "middle", textStyle: { color: "#8f9bab", fontSize: 13 } },
     });
     return;
   }
+  graphData = data;
   graphChart.setOption(
     {
       tooltip: {
@@ -1257,7 +1406,7 @@ async function refreshGraph(q = "") {
           return `${p.data.source} —${p.data.value || ""}→ ${p.data.target}`;
         },
       },
-      legend: [{ data: data.categories.map((c) => c.name), textStyle: { color: "#8f9bab" }, type: "scroll", right: 10, bottom: 10, pageIconColor: "#8f9bab", pageTextStyle: { color: "#8f9bab" } }],
+      legend: [{ show: false, data: data.categories.map((c) => c.name) }],
       series: [
         {
           type: "graph",
@@ -1271,14 +1420,15 @@ async function refreshGraph(q = "") {
           label: { show: true, position: "right", color: "#dbe3ef", fontSize: 11 },
           labelLayout: { hideOverlap: true },
           lineStyle: { color: "source", curveness: 0.15, opacity: 0.55 },
-          emphasis: { focus: "adjacency", lineStyle: { width: 3 } },
+          emphasis: { focus: "none", lineStyle: { width: 3 } },
           itemStyle: { borderColor: "#0b0e14", borderWidth: 1 },
         },
       ],
-      color: ["#4f8cff", "#3dd68c", "#e7c25f", "#f472b6", "#a78bfa", "#fb923c", "#2dd4bf", "#e879f9"],
+      color: data.categories.map((_, index) => graphCategoryColor(index)),
     },
     true
   );
+  renderGraphLegend();
 }
 
 $("#graph-refresh").addEventListener("click", () => refreshGraph($("#graph-search").value.trim()));
@@ -1377,7 +1527,8 @@ function renderModelHint(pfx) {
       bits.push("上下文 <b>" + fmtInt(ctx) + "</b> tokens"
         + (m && m.context_source === "hint" ? "（按模型名推测，可手改）" : ""));
     }
-    if (out) bits.push("单次输出上限 <b>" + fmtInt(out) + "</b>");
+    if (out) bits.push("单次输出上限 <b>" + fmtInt(out) + "</b> tokens");
+    if (m && !m.context_length) bits.push("上下文 <b>未知</b>（服务商未报告，可按实际限额手填）");
   } else if (m) {
     if (m.context_length) bits.push("上下文 <b>" + fmtInt(m.context_length) + "</b> tokens");
     if (m.max_output_tokens) bits.push("单次输出上限 <b>" + fmtInt(m.max_output_tokens) + "</b>");
@@ -1390,6 +1541,7 @@ function applyModelCapability(pfx, modelId) {
   const m = modelCapability(pfx, modelId);
   if (!m || pfx !== "llm") return;
   if (m.context_length) $("#llm-context-length").value = m.context_length;
+  else $("#llm-context-length").value = 0;  // 服务商未报告时不能沿用上一个模型的 128K 等旧值
   if (m.max_output_tokens) $("#llm-max-output").value = m.max_output_tokens;
   syncMaxTokensUI();
 }
@@ -1439,7 +1591,9 @@ function renderModelSelect(pfx) {
     : "";
   sel.innerHTML = '<option value="">— 选择模型 —</option>' + curOpt
     + list.map((m) => {
-      const cap = m.context_length ? " · 上下文 " + fmtCtx(m.context_length) : "";
+      const cap = m.context_length
+        ? " · 上下文 " + fmtCtx(m.context_length) + (m.context_source === "hint" ? "（推测）" : "")
+        : " · 上下文未知";
       return `<option value="${escapeHtml(m.id)}">${escapeHtml(m.id)}${cap}</option>`;
     }).join("")
     + '<option value="__manual__">✎ 手动输入模型名…</option>';
@@ -1478,7 +1632,9 @@ async function discoverModels(pfx, section) {
     DATA_MODELS[pfx] = r.models || [];
     renderModelSelect(pfx);
     const withCtx = DATA_MODELS[pfx].filter((m) => m.context_length).length;
-    hint.innerHTML = `已探测到 <b>${DATA_MODELS[pfx].length}</b> 个模型`
+    const total = r.discovered_count == null ? DATA_MODELS[pfx].length : r.discovered_count;
+    hint.innerHTML = `已探测到 <b>${total}</b> 个模型，当前类型匹配 <b>${DATA_MODELS[pfx].length}</b> 个`
+      + (total > DATA_MODELS[pfx].length ? "（已过滤其它类型）" : "")
       + (withCtx ? `，其中 ${withCtx} 个带上下文信息` : "")
       + "；选中即自动套用原生上下文窗口";
   } catch (e) {
@@ -1597,7 +1753,8 @@ function applyPreset(pfx, providerKey, clearKey = true) {
       const b = document.createElement("button");
       b.type = "button";
       b.className = "small";
-      b.textContent = (m.includes("/") ? m.split("/").pop() : m) + (i === 0 ? "（推荐）" : "");
+      b.textContent = (m.includes("/") ? m.split("/").pop() : m) + (i === 0 ? "（推荐）" : "")
+        + (p.llm_model_notes && p.llm_model_notes[m] ? " " + p.llm_model_notes[m] : "");
       b.addEventListener("click", () => {
         modelField.value = m;
         modelField.focus();

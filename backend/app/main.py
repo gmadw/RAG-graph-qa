@@ -16,6 +16,9 @@ from .providers import test_section, list_models, ProviderError
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 FRONTEND = ROOT / "frontend"
+# 打包成二进制程序后前端资源在解包目录里，用 RAG_FRONTEND 指向实际位置
+if os.environ.get("RAG_FRONTEND"):
+    FRONTEND = Path(os.environ["RAG_FRONTEND"])
 
 # 后台生成任务：客户端断开 SSE 后仍要跑完并落库。
 # 模块级 set 持有强引用，避免任务结束前被事件循环回收。
