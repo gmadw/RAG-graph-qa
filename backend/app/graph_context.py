@@ -1,9 +1,4 @@
-"""知识图谱可读化：把子图渲染成 AI 能直接理解的自然语言叙述。
 
-对标 Cognee 的 GRAPH_COMPLETION：单纯把三元组平铺给模型，模型只能「看到边」；
-本模块把图结构翻译成 实体卡片 + 多跳关系路径 + 概念社群，让模型能沿路径推理，
-并在回答里区分「原文直述」与「多跳推出」。
-"""
 import networkx as nx
 
 from . import db
@@ -18,7 +13,7 @@ MAX_COMMUNITIES = 4
 
 
 def _load_entities(ids) -> dict:
-    """批量取实体详情，避免逐条查询。"""
+
     if not ids:
         return {}
     marks = ",".join("?" * len(ids))
@@ -30,10 +25,7 @@ def _load_entities(ids) -> dict:
 
 
 def _fetch_subgraph(seed_ids, kb_id, hops: int):
-    """从种子实体出发逐跳收集边与节点，返回 (edges, node_ids)。
 
-    与 graph_search 的差别：这里保留方向与边上的多条关系，用于生成可读路径。
-    """
     conn = db.get_conn()
     kb_sub = "(SELECT id FROM documents WHERE kb_id=?)"
     frontier = set(seed_ids)
@@ -87,7 +79,7 @@ def _build_digraph(edges) -> nx.DiGraph:
 
 
 def _chain_text(chain, names: dict) -> str:
-    """[(a, rel, b), ...] → "A --rel--> B --rel--> C"。"""
+
     if not chain:
         return ""
     parts = [names.get(chain[0][0], "?")]
@@ -99,7 +91,7 @@ def _chain_text(chain, names: dict) -> str:
 
 def _relation_paths(G: nx.DiGraph, seeds, names: dict, max_paths: int = MAX_PATHS,
                     max_len: int = 3) -> list:
-    """从种子实体沿出边展开多跳路径，优先走度数高的节点（信息量更大）。"""
+
     paths, seen = [], set()
     for s in seeds:
         if s not in G:
@@ -115,7 +107,7 @@ def _relation_paths(G: nx.DiGraph, seeds, names: dict, max_paths: int = MAX_PATH
                     seen.add(key)
                     paths.append({"text": text, "hops": len(chain), "nodes": [c[0] for c in chain] + ([chain[-1][2]] if chain else [])})
                 continue
-            # 列表尾部先弹出 → 先走度数高的分支，保证有限预算下拿到主干路径
+
             succs.sort(key=lambda x: G.out_degree(x[0]))
             for n, d in succs[-3:]:
                 rels = d.get("relations") or ["关联"]
@@ -125,7 +117,7 @@ def _relation_paths(G: nx.DiGraph, seeds, names: dict, max_paths: int = MAX_PATH
 
 
 def _communities(G: nx.DiGraph, names: dict, seeds: set) -> list:
-    """无向化后做贪心模块度聚类，返回与问题相关的社群（含核心实体）。"""
+
     UG = nx.Graph(G)
     if UG.number_of_nodes() < 6:
         return []
@@ -138,7 +130,7 @@ def _communities(G: nx.DiGraph, names: dict, seeds: set) -> list:
     for comm in raw[:MAX_COMMUNITIES]:
         members = list(comm)
         if not any(m in seeds for m in members) and seeds:
-            # 与问题无关的社群不进入上下文，避免噪声
+
             continue
         core = sorted(members, key=lambda n: -UG.degree(n))[:3]
         out.append({
@@ -151,11 +143,7 @@ def _communities(G: nx.DiGraph, names: dict, seeds: set) -> list:
 
 
 def _render(seed_names, cards, paths, communities, note_block, stats) -> str:
-    """把结构化结果渲染为自然语言。模型对「有主语的句子」比裸三元组更敏感。
 
-    小标题不用「一、二、」编号：某些区块（如社群）可能为空，
-    固定编号会出现跳号，反而让模型误以为内容缺失。
-    """
     if not cards and not paths:
         return ""
     lines = ["【知识图谱解读】"]
@@ -193,7 +181,7 @@ def _render(seed_names, cards, paths, communities, note_block, stats) -> str:
 
 
 def _fallback_seeds(query: str, kb_id):
-    """LLM 不可用时的实体链接兜底：按名称/别名做子串匹配。"""
+
     hits = []
     for kw in [query.strip()[:20]]:
         if kw:
@@ -209,11 +197,7 @@ def _fallback_seeds(query: str, kb_id):
 
 async def read_graph(query: str = "", kb_id: int = None, hops: int = 2,
                      max_chunks: int = 6) -> dict:
-    """图谱可读化检索：返回叙述文本 + 三元组 + 引用分块，结构与 graph_search 兼容。
 
-    与 graph_search 的分工：graph_search 负责「找到原文分块」，本函数负责
-    「让模型读懂图」，两者在 hybrid 模式下互补。
-    """
     usage = None
     ents = []
     if query:
@@ -226,8 +210,8 @@ async def read_graph(query: str = "", kb_id: int = None, hops: int = 2,
 
     seed_ids = [e["id"] for e in ents]
     if not seed_ids:
-        # 无明确实体时给「全库图景」一个起点：取图上最活跃的实体，
-        # 这样「总结一下这张知识图谱」这类问题也能得到结构化叙述。
+
+
         seed_ids = db.top_entity_ids(kb_id, limit=5)
     edges, node_ids = _fetch_subgraph(seed_ids, kb_id, hops)
     if not edges:
@@ -241,7 +225,7 @@ async def read_graph(query: str = "", kb_id: int = None, hops: int = 2,
     ent_map = _load_entities(node_ids)
     names = {i: e["name"] for i, e in ent_map.items()}
 
-    # 度数取无向图：有向图里「被引用的实体」出度可能为 0，会漏掉重要枢纽
+
     degree = dict(UG.degree())
     ordered = sorted(G.nodes(), key=lambda n: (-degree.get(n, 0), n))
     focus = [n for n in seed_ids if n in G] or ordered
@@ -277,7 +261,7 @@ async def read_graph(query: str = "", kb_id: int = None, hops: int = 2,
             suffix = "（笔记双链）"
         triples.append(f"{names.get(h, '?')} --{rel}--> {names.get(t, '?')}{suffix}")
 
-    # 路径上的原文分块：优先种子实体直接关联的块，其次路径命中的块
+
     chunk_ids, seen = [], set()
     for n in focus:
         for _u, _v, d in list(G.out_edges(n, data=True)) + list(G.in_edges(n, data=True)):
@@ -320,11 +304,7 @@ async def read_graph(query: str = "", kb_id: int = None, hops: int = 2,
 
 
 def render_subgraph_brief(edges, node_ids, kb_id=None, max_chars: int = 1200) -> str:
-    """把给定边集合渲染成简短叙述（供已有 graph_search 结果复用，不额外查库）。
 
-    hybrid 模式下 graph_search 已经拿到了子图边，无需重跑一遍 BFS/LLM，
-    这里只做「结构化 → 自然语言」的转换。
-    """
     G = _build_digraph(edges)
     if not G.number_of_nodes():
         return ""

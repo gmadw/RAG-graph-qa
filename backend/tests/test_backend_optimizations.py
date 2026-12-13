@@ -1,11 +1,11 @@
-"""回归：后端性能改造与本次修掉的正确性缺陷。"""
+
 import numpy as np
 
 from app import config, db, rag
 from helpers import add_doc
 
 
-# ---------- 配置读缓存 ----------
+
 
 def test_get_settings_returns_copies_and_invalidates_on_write():
     a, b = config.get_settings(), config.get_settings()
@@ -14,7 +14,7 @@ def test_get_settings_returns_copies_and_invalidates_on_write():
     a["llm"]["model"] = "被篡改"
     assert config.get_settings()["llm"]["model"] != "被篡改"
 
-    # 任何写 settings 的路径（含测试夹具直接调用）都要让缓存失效
+
     stored = db.get_setting("settings", {}) or {}
     stored["retrieval"] = {"top_k": 11}
     db.set_setting("settings", stored)
@@ -29,7 +29,7 @@ def test_settings_cache_reacts_to_environment_change(monkeypatch):
         "环境变量变了要自动重建缓存"
 
 
-# ---------- 索引 ----------
+
 
 def test_hot_path_indexes_exist_and_are_used():
     conn = db.get_conn()
@@ -47,10 +47,10 @@ def test_hot_path_indexes_exist_and_are_used():
     assert "idx_chunks_tag" in plan and "SEARCH" in plan, "embed_tag 过滤不能是全表扫描"
 
 
-# ---------- 向量缓存 ----------
+
 
 def test_all_vectors_skips_mismatched_dimensions(kb_id):
-    """同一签名下混入异维度 BLOB 时，旧逻辑会抛 ValueError 让整个问答 500。"""
+
     did = db.insert_document("mix.md", ".md", 10, "", kb_id=kb_id)
     db.insert_chunks(did, "mix::v1", [
         (0, "正常块", np.full(8, 1.0, dtype=np.float32)),
@@ -72,13 +72,13 @@ def test_update_document_kb_id_invalidates_cache(kb_id):
     kb2 = db.create_kb("第二知识库")
     did = db.insert_document("v.md", ".md", 10, "", kb_id=kb_id)
     db.insert_chunks(did, "tag::v1", [(0, "块", np.full(8, 1.0, dtype=np.float32))])
-    assert len(db.all_vectors("tag::v1", kb_id=kb_id)[1]) == 1  # 构建缓存
+    assert len(db.all_vectors("tag::v1", kb_id=kb_id)[1]) == 1
     db.update_document(did, kb_id=kb2)
     assert len(db.all_vectors("tag::v1", kb_id=kb_id)[1]) == 0
     assert len(db.all_vectors("tag::v1", kb_id=kb2)[1]) == 1
 
 
-# ---------- 引用批量查询 ----------
+
 
 def test_refs_payload_resolves_doc_names(kb_id):
     d1 = add_doc(kb_id, "a.md", "内容A")
@@ -92,10 +92,10 @@ def test_refs_payload_resolves_doc_names(kb_id):
     assert [r["doc"] for r in refs] == ["a.md", "b.md", "https://example.com/x"]
 
 
-# ---------- 孤儿实体清理 ----------
+
 
 def test_orphan_cleanup_survives_null_relation_endpoints():
-    """NOT IN 子查询含 NULL 时恒为 NULL，旧的清理 SQL 会静默失效。"""
+
     conn = db.get_conn()
     cur = conn.execute(
         "INSERT INTO entities(name,norm,type) VALUES(?,?,?)",
@@ -105,6 +105,6 @@ def test_orphan_cleanup_survives_null_relation_endpoints():
         "INSERT INTO relations(head_id,tail_id,relation) VALUES(NULL,NULL,'异常关系')")
     conn.commit()
 
-    db.clear_doc_relations(-1)  # doc_id 不存在，只触发孤儿实体清理
+    db.clear_doc_relations(-1)
     assert conn.execute(
         "SELECT id FROM entities WHERE id=?", (orphan,)).fetchone() is None

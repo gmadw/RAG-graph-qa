@@ -1,4 +1,4 @@
-"""Obsidian 笔记解析纯函数测试：frontmatter、双链、标签、标题与别名。"""
+
 from app import notes
 
 
@@ -19,7 +19,7 @@ def test_parse_frontmatter_without_delimiter_returns_original():
 
 
 def test_parse_frontmatter_unclosed_returns_original():
-    """frontmatter 没闭合时不能把整篇当元信息吃掉，否则正文全部丢失。"""
+
     text = "---\ntitle: 坏掉的头部\n正文其实在这里"
     fm, body = notes.parse_frontmatter(text)
     assert fm == {}
@@ -43,7 +43,7 @@ def test_extract_links_embed_kind():
 
 
 def test_extract_links_pure_anchor_skipped():
-    """[[#本页锚点]] 指向本文，不产生跨笔记边。"""
+
     assert notes.extract_links("[[#本章小结]]") == []
 
 
@@ -62,7 +62,7 @@ def test_extract_links_records_line_and_context():
 
 
 def test_extract_links_dedup():
-    """同一目标 + 同一锚点只保留一条，但不同锚点算不同链接。"""
+
     text = "[[Raft]] 与 [[Raft]]，以及 [[Raft#选举]]"
     links = notes.extract_links(text)
     assert len(links) == 2
@@ -88,13 +88,13 @@ def test_note_aliases_multiple_keys():
 
 
 def test_sync_note_strips_frontmatter_from_links():
-    """frontmatter 里的 [[...]] 不应被当成正文双链。"""
+
     text = "---\ntitle: T\nrelated: '[[Ghost]]'\n---\n正文没有链接"
     links = notes.extract_links(notes.parse_frontmatter(text)[1])
     assert links == []
 
 def test_extract_mdlink_parses_relative_note():
-    """标准 Markdown 相对链接也能被识别，不强制使用 Obsidian 语法。"""
+
     links = notes.extract_links("参见 [Raft 实现](笔记/Raft.md#选举) 与 [Paxos](Paxos.md)。")
     assert [l["target"] for l in links] == ["Raft.md", "Paxos.md"]
     assert links[0]["anchor"] == "选举"
@@ -109,7 +109,7 @@ def test_extract_mdlink_skips_external_images_and_anchors():
 def test_extract_links_merges_wikilink_and_mdlink():
     text = "[[Raft]] 与 [Raft](Raft.md) 指向同一篇笔记"
     links = notes.extract_links(text)
-    # 两种写法各记一条（kind 不同），建边时按目标去重，不会产生重复边
+
     assert {l["kind"] for l in links} == {"wikilink", "mdlink"}
     assert {db_norm(l["target"]) for l in links} == {"raft"}
 

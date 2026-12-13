@@ -1,8 +1,4 @@
-"""文件夹来源：原地索引、增量扫描、删除安全与多库共享。
 
-覆盖用户关心的边界：不复制原文件、目录增删改、删除文档/知识库不误删原位文件、
-同一文件夹被多个知识库引用、上传型文档保持原有托管副本行为。
-"""
 import pytest
 from fastapi.testclient import TestClient
 
@@ -30,7 +26,7 @@ def _make_tree(root):
     sub = root / "sub"
     sub.mkdir()
     (sub / "fc.md").write_text("# 丙\n来自子目录。", encoding="utf-8")
-    (root / "ignore.exe").write_bytes(b"binary")   # 不支持的类型应被忽略
+    (root / "ignore.exe").write_bytes(b"binary")
 
 
 def _create_folder_kb(client, name, folder):
@@ -51,7 +47,7 @@ def test_create_kb_with_folder_indexes_in_place(tmp_path):
 
     assert {d["filename"] for d in docs} == {"fa.md", "fb.txt", "sub/fc.md"}
     assert all(d["source_path"] and d["chunk_count"] > 0 for d in docs), docs
-    # 原始文件留在原位，uploads 下不应出现副本
+
     assert (src / "fa.md").is_file()
     assert not any(p.name.endswith("fa.md") for p in db.UPLOAD_DIR.rglob("*"))
 
@@ -113,7 +109,7 @@ def test_same_folder_shared_by_two_kbs(tmp_path):
         assert len(docs_a) == len(docs_b) == 3
         assert not ({d["id"] for d in docs_a} & {d["id"] for d in docs_b})
 
-        # 删掉 A 库不应影响 B 库的索引与磁盘文件
+
         assert client.delete(f"/api/kbs/{kb_a}").status_code == 200
         docs_b = client.get("/api/documents", params={"kb_id": kb_b}).json()
 
@@ -122,7 +118,7 @@ def test_same_folder_shared_by_two_kbs(tmp_path):
 
 
 def test_upload_documents_keep_managed_copy(kb_id):
-    """回归：上传型文档仍复制到 uploads/kb_{id}，删除时清理副本。"""
+
     with TestClient(app) as client:
         r = client.post(
             f"/api/documents/upload?kb_id={kb_id}",

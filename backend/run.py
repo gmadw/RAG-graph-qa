@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""启动脚本：python run.py [--host 127.0.0.1] [--port 8730]"""
+
 import argparse
 import uvicorn
 

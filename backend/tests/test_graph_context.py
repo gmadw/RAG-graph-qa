@@ -1,4 +1,4 @@
-"""图谱可读化测试：多跳路径、叙述渲染、无 LLM 时的图谱解读端到端。"""
+
 import asyncio
 
 import networkx as nx
@@ -41,12 +41,12 @@ def test_render_puts_entities_paths_and_notes_together():
     assert "张三 --任职于--> 阿里巴巴" in text
     assert "社群1" in text
     assert "【笔记网络】3 篇笔记" in text
-    # 没有实体卡片和路径时不产出空叙述，避免把空段落塞进 prompt
+
     assert graph_context._render([], [], [], [], "", None) == ""
 
 
 def test_read_graph_without_llm_uses_top_entities(kb_id):
-    """LLM 不可用时走兜底：按图上最活跃实体做种子，仍能产出可读叙述。"""
+
     doc = add_doc(kb_id, "公司.md", "张三任职于阿里巴巴，阿里巴巴总部在杭州。")
     add_triple("张三", "人物", "任职于", "阿里巴巴", "公司", doc_id=doc)
     add_triple("阿里巴巴", "公司", "总部位于", "杭州", "地点", doc_id=doc)
@@ -71,7 +71,7 @@ def test_communities_are_skipped_for_tiny_graph():
 
 
 def test_render_subgraph_brief_without_db_lookup(kb_id):
-    """hybrid 模式复用 graph_search 的边：不重跑 BFS，只做叙述化。"""
+
     doc = add_doc(kb_id, "技术.md", "Raft 是共识算法。")
     h1, t1 = add_triple("Raft", "技术", "属于", "共识算法", "概念", doc_id=doc)
     edges = [{"head_id": h1, "tail_id": t1, "relation": "属于", "chunk_id": None, "kind": "extracted"}]

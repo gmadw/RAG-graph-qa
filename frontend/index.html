@@ -4,14 +4,12 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>知识库问答 · RAG + 知识图谱</title>
-<!-- 内联 favicon：避免每次访问都打出一个 404（控制台噪音 + 无谓请求） -->
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310141c'/%3E%3Ccircle cx='11' cy='10' r='3.4' fill='%234f8cff'/%3E%3Ccircle cx='22' cy='14' r='2.6' fill='%233dd68c'/%3E%3Ccircle cx='14' cy='23' r='2.6' fill='%23e7c25f'/%3E%3Cpath d='M11 10 22 14 14 23 11 10' stroke='%232e3950' stroke-width='1.4' fill='none'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <div id="app">
 
-  <!-- 侧边栏 -->
   <aside class="sidebar">
     <div class="logo">
       <svg class="mark" viewBox="0 0 26 26" fill="none">
@@ -48,10 +46,8 @@
     </div>
   </aside>
 
-  <!-- 主区域 -->
   <main class="main">
 
-    <!-- 聊天视图 -->
     <section class="view active" id="view-chat">
       <div class="chat-toolbar">
         <button class="small primary" id="btn-new-chat">＋ 新对话</button>
@@ -112,7 +108,6 @@
       </div>
     </section>
 
-    <!-- 文档视图 -->
     <section class="view" id="view-docs">
       <div class="view-header">
         <h2>文档库</h2>
@@ -165,7 +160,6 @@
       </div>
     </section>
 
-    <!-- 图谱视图 -->
     <section class="view" id="view-graph">
       <div class="view-header">
         <h2>知识图谱</h2>
@@ -197,7 +191,6 @@
       </div>
     </section>
 
-    <!-- 设置视图 -->
     <section class="view" id="view-settings">
       <div class="view-header">
         <h2>模型设置</h2>
@@ -380,7 +373,6 @@
   </main>
 </div>
 
-<!-- 检索调试弹窗 -->
 <div class="debug-modal" id="kb-modal">
   <div class="debug-box kb-box">
     <h3>新建知识库 <span class="sub">可选：直接使用本地文件夹作为数据来源</span></h3>
@@ -427,7 +419,6 @@
   </div>
 </div>
 
-<!-- 本体（Ontology）使用教程 -->
 <div class="debug-modal" id="onto-help-modal">
   <div class="debug-box help-box">
     <h3>「知识图谱本体（Ontology）」使用教程<button class="small" id="onto-help-close" type="button">关闭</button></h3>
@@ -460,10 +451,8 @@
   </div>
 </div>
 
-<!-- 离线 Markdown 渲染与 HTML 清洗（版本随源码固定，不依赖 CDN） -->
 <script src="/static/marked.umd.js" defer></script>
 <script src="/static/purify.min.js" defer></script>
-<!-- echarts（约 1MB）按需加载：仅在首次进入「知识图谱」视图时由 app.js 动态注入 -->
 <script src="/static/app.js" defer></script>
 </body>
 </html>

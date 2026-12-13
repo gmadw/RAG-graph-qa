@@ -1,4 +1,4 @@
-"""回归：本地服务商预设（llama.cpp / LM Studio）的端点、环境覆盖与联动。"""
+
 from fastapi.testclient import TestClient
 
 from app import config, providers
@@ -16,7 +16,7 @@ def test_local_presets_have_openai_compatible_urls():
     assert config.PRESETS["lm_studio"]["base_url"] == "http://localhost:1234/v1"
     for key in ("llama_cpp", "lm_studio"):
         p = config.PRESETS[key]
-        # 前端 applyPreset 会读取这些字段，缺一个就会残留上一家的模型名
+
         for field in _PRESET_FIELDS:
             assert field in p, f"{key} 缺字段 {field}"
 
@@ -53,7 +53,7 @@ def test_local_presets_do_not_use_ollama_native_ocr():
         "http://localhost:8080/v1", {"provider": "llama_cpp"}) is False
     assert providers._looks_like_ollama(
         "http://localhost:1234/v1", {"provider": "lm_studio"}) is False
-    # 即使 URL 里带了 11434，显式选了新预设也不该误走 Ollama 原生接口
+
     assert providers._looks_like_ollama(
         "http://localhost:11434/v1", {"provider": "llama_cpp"}) is False
     assert providers._looks_like_ollama(
@@ -61,7 +61,7 @@ def test_local_presets_do_not_use_ollama_native_ocr():
 
 
 def test_key_vault_works_for_new_local_providers():
-    """新预设也要享受「按提供商记住 Key」：本地 Key 切换往返不丢。"""
+
     cfg = config.save_settings({
         "llm": {"provider": "lm_studio", "api_key": "local-key-123456",
                 "base_url": "http://localhost:1234/v1"}})

@@ -1,4 +1,4 @@
-/* ================= 工具 ================= */
+
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => document.querySelectorAll(s);
 
@@ -11,7 +11,7 @@ async function api(path, opts = {}) {
     let msg = res.statusText;
     try {
       const j = await res.json();
-      msg = j.detail || j.error || msg;  // 业务错误（如检索 502 返回 {error}）也要透出真实原因
+      msg = j.detail || j.error || msg;
     } catch (e) {}
     throw new Error(msg);
   }
@@ -21,7 +21,7 @@ async function api(path, opts = {}) {
 function toast(msg, ok = true) {
   const el = document.createElement("div");
   el.className = "toast" + (ok ? "" : " err");
-  // 多条通知纵向堆叠，避免互相遮挡
+
   el.style.top = 18 + document.querySelectorAll(".toast").length * 48 + "px";
   el.setAttribute("role", "status");
   el.textContent = msg;
@@ -37,16 +37,15 @@ function fmtSize(n) {
   return n + " B";
 }
 
-/* 数字输入取值：允许 0（表示不限制），非法值回落到默认值 */
+
 function clampInt(raw, min, max, fallback) {
   const v = parseInt(raw, 10);
   if (!Number.isFinite(v)) return fallback;
   return Math.min(max, Math.max(min, v));
 }
 
-/* ================= 时间 ================= */
-/* 数据库 created_at 由 time.time() 写入（Unix 秒），按浏览器本地时区展示；
-   同时兼容毫秒时间戳，避免外部导入数据格式不一致时出现 1970 年。 */
+
+
 function toDate(ts) {
   if (ts == null || ts === "") return null;
   const n = Number(ts);
@@ -76,7 +75,7 @@ function fmtChatTime(ts) {
     : `${_p2(d.getMonth() + 1)}-${_p2(d.getDate())} ${_p2(d.getHours())}:${_p2(d.getMinutes())}`;
 }
 
-/* ================= 知识库 ================= */
+
 let KBS = [];
 let currentKbId = null;
 
@@ -85,7 +84,7 @@ function kbNameOf(id) {
   return k ? k.name : "未选择";
 }
 
-/* 当前库若是文件夹来源：显示目录路径并露出「重扫目录」入口 */
+
 function renderKbSource() {
   const kb = KBS.find((k) => k.id === currentKbId);
   const dir = (kb && kb.source_dir) || "";
@@ -152,7 +151,7 @@ async function setKb(kbId, opts = {}) {
   if ($("#view-docs").classList.contains("active")) loadDocs();
   if ($("#view-graph").classList.contains("active")) refreshGraph($("#graph-search").value.trim());
   loadKbStatus();
-  // 知识库即问答语境：一旦切换就开启新对话，避免沿用旧库的会话绑定
+
   if (changed || opts.resetChat) newChat();
 }
 
@@ -165,7 +164,7 @@ $("#kb-tabs").addEventListener("click", (e) => {
   if (tab) setKb(parseInt(tab.dataset.id, 10));
 });
 
-/* ---------- 新建知识库：可选本地文件夹作为数据来源 ---------- */
+
 let kbBrowsePath = "";
 
 function openKbModal() {
@@ -185,7 +184,7 @@ function kbError(msg) {
   $("#kb-error").textContent = msg || "";
 }
 
-/* 浏览器拿不到本地绝对路径，本地后端代为列目录；只列文件夹名，不读文件内容 */
+
 async function browseDirs(path) {
   let data;
   try {
@@ -316,7 +315,7 @@ $("#btn-del-kb").addEventListener("click", async () => {
   }
 });
 
-/* ================= 视图路由 ================= */
+
 let graphChart = null;
 $("#nav").addEventListener("click", (e) => {
   const item = e.target.closest(".nav-item");
@@ -327,8 +326,8 @@ $("#nav").addEventListener("click", (e) => {
   $$(".view").forEach((v) => v.classList.remove("active"));
   $("#view-" + view).classList.add("active");
   if (view === "chat") {
-    // 切回问答视图：最后一条回答若仍是「生成中 / 未完成」占位，就从数据库跟踪刷新。
-    // 后端生成与连接已解耦，切页期间照样跑完并落库，这里负责把结果取回来。
+
+
     if (currentChatId != null && !sending && lastBotIncomplete()) ensureChatFresh();
     scrollChat(true);
   }
@@ -337,22 +336,21 @@ $("#nav").addEventListener("click", (e) => {
   if (view === "settings") loadSettings();
 });
 
-/* 浏览器标签页 / 预览面板重新可见时，也把后台已生成的回答取回来 */
+
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   if (!$("#view-chat").classList.contains("active")) return;
   if (currentChatId != null && !sending && lastBotIncomplete()) ensureChatFresh();
 });
 
-/* ================= 聊天 ================= */
+
 const CHAT_ID_KEY = "chat_id";
 let currentChatId = null;
 let sending = false;
-let sendSeq = 0;          // 流式请求序号：切换会话/新对话后，旧响应停止渲染
-let restoring = false;    // 恢复历史消息时的防重入标志
+let sendSeq = 0;
+let restoring = false;
 
-/* 当前会话持久化到 localStorage：视图切换、页面刷新或预览面板重建后，
-   前端内存状态会全部丢失，靠这个 id 才能从数据库把问答记录取回来。 */
+
 function rememberChat(chatId) {
   currentChatId = chatId;
   if (chatId == null) localStorage.removeItem(CHAT_ID_KEY);
@@ -360,10 +358,7 @@ function rememberChat(chatId) {
 }
 function forgetChat() { rememberChat(null); }
 
-/* 切换会话 / 新对话：只让旧响应停止渲染，绝不取消 HTTP 请求。
-   以前这里会 abort()，服务端 SSE 生成器随即被取消，回答半途而废只留下
-   「本轮回答未完成」占位。现在生成已与连接解耦，保持请求读完，
-   后台才能把完整回答写进原会话，切回来就能看到。 */
+
 function stopActiveStream() {
   sendSeq++;
   stopChatRefresh();
@@ -403,8 +398,8 @@ $("#chat-input").addEventListener("keydown", (e) => {
 $("#btn-send").addEventListener("click", sendQuery);
 
 function escapeHtml(s) {
-  // 引号也必须转义：知识库名/文件名/错误信息会被拼进 title="..." 这类属性里，
-  // 只转义 &<> 时一个双引号就能闭合属性并注入事件处理器。
+
+
   return String(s ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -413,9 +408,7 @@ function escapeHtml(s) {
     .replace(/'/g, "&#39;");
 }
 
-/* Markdown 渲染 + [n] 引用转上标。
-   marked / DOMPurify 均随项目本地打包，离线可用；模型输出先清洗再插入 DOM，
-   避免回答中的原始 HTML、事件属性或危险 URL 注入页面。 */
+
 function renderMd(text) {
   const parsed = window.marked.parse(String(text || ""), {
     gfm: true,
@@ -428,7 +421,7 @@ function renderMd(text) {
   const template = document.createElement("template");
   template.innerHTML = clean;
 
-  /* 只改写正文文本节点：代码、链接地址和已有标签属性里的 [1] 保持原样。 */
+
   const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_TEXT);
   const textNodes = [];
   while (walker.nextNode()) {
@@ -455,7 +448,7 @@ function renderMd(text) {
     node.replaceWith(fragment);
   }
 
-  /* 表格在窄屏可横向滚动；外链新标签打开，避免模型回答带走当前工作台。 */
+
   template.content.querySelectorAll("table").forEach((table) => {
     const wrapper = document.createElement("div");
     wrapper.className = "markdown-table-scroll";
@@ -469,8 +462,8 @@ function renderMd(text) {
   return template.innerHTML;
 }
 
-/* ===== 模型速率与 token 用量 ===== */
-/* 与后端 providers.estimate_tokens 同口径：CJK ≈1 token/字，其余 ≈1/4 token/字符 */
+
+
 function estimateTokens(text) {
   if (!text) return 0;
   let cjk = 0;
@@ -478,7 +471,7 @@ function estimateTokens(text) {
   return Math.max(1, Math.round(cjk + (text.length - cjk) / 4));
 }
 const fmtInt = (n) => (n || 0).toLocaleString("en-US");
-/* 上下文窗口/引用条数这类大数字：12345 → 12.3K，1000000 → 1M */
+
 function fmtCtx(n) {
   n = +n || 0;
   if (n >= 1000000) return (n / 1000000).toFixed(n % 1000000 ? 1 : 0) + "M";
@@ -486,7 +479,7 @@ function fmtCtx(n) {
   return String(n);
 }
 
-/* 流式过程中的实时速率（按字符估算，最终被 stats 事件的精确值替换） */
+
 function updateLiveUsage(msgEl, acc, firstDeltaAt) {
   const el = msgEl.querySelector(".usage-line");
   if (!el) return;
@@ -513,7 +506,7 @@ function showUsage(msgEl, s) {
   if (s.reasoning_tokens) parts.push("💭 含思考 " + fmtInt(s.reasoning_tokens));
   const total = s.total_tokens || (s.prompt_tokens || 0) + (s.completion_tokens || 0);
   let line = parts.join(" · ") + " · 共 " + fmtInt(total) + " tokens";
-  // 模型原生上下文窗口（探测得到时才显示）：直观看本轮的输入+输出占了多少
+
   if (s.context_window) {
     const pct = total ? Math.min(100, (total / s.context_window) * 100) : 0;
     const pctText = pct > 0 && pct < 1 ? pct.toFixed(1) : String(Math.round(pct));
@@ -530,7 +523,7 @@ function showUsage(msgEl, s) {
 function appendMsg(role, content = "", refs = null, msgId = null, createdAt = null) {
   const empty = $("#chat-empty");
   if (empty) empty.remove();
-  // 数据库中已有 created_at 的历史消息用库里的时间；新发出的消息用客户端当前时间
+
   const ts = createdAt == null ? Date.now() / 1000 : createdAt;
   const d = toDate(ts);
   const timeHtml = d
@@ -571,7 +564,7 @@ function appendMsg(role, content = "", refs = null, msgId = null, createdAt = nu
 
 function scrollChat(force = false) {
   const box = $("#chat-messages");
-  // 用户上翻阅读历史时不强行拉回底部：仅贴近底部或新消息入列时才滚动
+
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 90;
   if (force || nearBottom) box.scrollTop = box.scrollHeight;
 }
@@ -647,12 +640,11 @@ async function sendQuery() {
   let acc = "";
   let statsData = null;
   let firstDeltaAt = null;
-  /* 流式渲染合并：SSE 每 token 一次 delta，直接 innerHTML 全量重渲是 O(n²) 成本，
-     长回答会越写越卡。用 rAF 把同一帧内的多个 delta 合并成一次渲染。 */
+
   let renderQueued = false;
   function flushRender() {
     renderQueued = false;
-    if (seq !== sendSeq) return;  // 已切到其他会话：丢弃积压渲染，防止旧内容闪回
+    if (seq !== sendSeq) return;
     contentEl.innerHTML = renderMd(acc);
     updateLiveUsage(botEl, acc, firstDeltaAt);
     scrollChat();
@@ -673,7 +665,7 @@ async function sendQuery() {
         mode: $("#chat-mode").value,
         kb_id: currentKbId,
         web: $("#web-search").checked,
-        // 空串 = 跟随「模型设置」里的默认思考深度；其它值只影响本次请求
+
         reasoning: $("#chat-reasoning") ? $("#chat-reasoning").value : "",
       }),
     });
@@ -682,8 +674,8 @@ async function sendQuery() {
       try { const j = await res.json(); if (j && j.detail) msg = j.detail; } catch (e) {}
       throw new Error(msg);
     }
-    // 响应头里的会话 id 在流开始之前就可用：此刻就落盘，
-    // 即便马上切页 / 刷新导致 SSE 中断，也知道该去哪个会话恢复记录。
+
+
     const hdrChatId = parseInt(res.headers.get("X-Chat-Id") || "", 10);
     if (Number.isFinite(hdrChatId) && hdrChatId > 0 && hdrChatId !== currentChatId) {
       rememberChat(hdrChatId);
@@ -695,8 +687,8 @@ async function sendQuery() {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      // 已切到新对话/其他会话：继续把响应读完但不渲染，保证后端这一轮
-      // 生成正常跑完并落库；中途 return 会让连接悬着，反而拖累服务端。
+
+
       if (seq !== sendSeq) continue;
       buf += decoder.decode(value, { stream: true });
       const parts = buf.split("\n\n");
@@ -709,8 +701,8 @@ async function sendQuery() {
         let data = {};
         try { data = JSON.parse(dataMatch[1]); } catch (e) {}
         if (ev === "chat") {
-          // 会话 id 在流开始时即落盘：即使随后切页 / 刷新导致连接中断，
-          // 也能凭这个 id 从数据库恢复这轮问答记录。
+
+
           if (data.chat_id && data.chat_id !== currentChatId) {
             rememberChat(data.chat_id);
             loadChatList();
@@ -734,14 +726,14 @@ async function sendQuery() {
             loadChatList();
           }
           if (data.message_id) botEl.dataset.msgId = data.message_id;
-          if (!statsData) hideUsage(botEl);  // 无用量数据（如知识库为空的固定回复）时隐藏行
+          if (!statsData) hideUsage(botEl);
         }
       }
     }
     if (seq !== sendSeq) return;
     if (!acc) contentEl.innerHTML = '<span style="color:var(--muted)">（未收到回答正文。可在「模型设置」调大「最大生成 token 数 / 自动续写轮数」，或调小引用条数后重试。）</span>';
   } catch (e) {
-    if (seq !== sendSeq) return;  // 已切换会话：旧响应不再渲染
+    if (seq !== sendSeq) return;
     hideUsage(botEl);
     contentEl.innerHTML = `<span style="color:var(--red)">请求失败：${escapeHtml(e.message)}。请确认模型设置正确。</span>`;
   } finally {
@@ -753,7 +745,7 @@ async function sendQuery() {
   }
 }
 
-/* 复制某条消息的正文（不含引用面板、用量行等附属信息） */
+
 async function copyMessageText(btn) {
   const msgEl = btn.closest(".msg");
   const contentEl = msgEl && msgEl.querySelector(".content");
@@ -770,7 +762,7 @@ async function copyMessageText(btn) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(text);
     } else {
-      // 非安全上下文（http + 局域网 IP）没有 clipboard API，退回 execCommand
+
       const ta = document.createElement("textarea");
       ta.value = text;
       ta.style.position = "fixed";
@@ -790,16 +782,16 @@ async function copyMessageText(btn) {
   }
 }
 
-/* 历史会话 / 建议问题 / 引用跳转（事件委托） */
+
 $("#msg-wrap").addEventListener("click", async (e) => {
-  // 复制按钮：用户与助手两侧都有
+
   const copyBtn = e.target.closest(".copy-btn");
   if (copyBtn) {
     e.stopPropagation();
     copyMessageText(copyBtn);
     return;
   }
-  // 空态建议问题：点一下即填入输入框
+
   const sug = e.target.closest(".sug");
   if (sug) {
     const inp = $("#chat-input");
@@ -808,17 +800,17 @@ $("#msg-wrap").addEventListener("click", async (e) => {
     inp.focus();
     return;
   }
-  // 引用上标 [n] → 滚动到下方对应来源并高亮
+
   const cite = e.target.closest("sup.cite");
   if (cite) {
     const n = cite.dataset.n;
-    // 只在当前这条回答的引用面板里找：全局查找会跳到历史消息的同号引用
+
     const msgEl = cite.closest(".msg");
     const ref = msgEl && msgEl.querySelector(`.refs-panel .ref-item[data-n="${n}"]`);
     if (ref) {
       ref.scrollIntoView({ behavior: "smooth", block: "nearest" });
       ref.classList.remove("flash");
-      void ref.offsetWidth; // 重启动画
+      void ref.offsetWidth;
       ref.classList.add("flash");
     }
     return;
@@ -878,8 +870,7 @@ async function loadChatList() {
   }
 }
 
-/* 以数据库为准重建消息区：页面刷新、视图状态丢失、打开历史会话都走这里。
-   每条消息带 created_at，恢复后仍显示原始发送时间。 */
+
 function renderChatMessages(msgs) {
   $("#msg-wrap").innerHTML = "";
   if (!msgs || !msgs.length) {
@@ -889,14 +880,11 @@ function renderChatMessages(msgs) {
   for (const m of msgs) {
     const el = appendMsg(m.role === "user" ? "user" : "bot", m.content, m.refs, m.id, m.created_at);
     if (m.role !== "user" && m.refs && m.refs.length) showRefs(el, m.refs);
-    if (m.role !== "user" && m.stats) showUsage(el, m.stats);  // 历史回答的用量与速率
+    if (m.role !== "user" && m.stats) showUsage(el, m.stats);
   }
 }
 
-/* ===== 后台生成跟踪 =====
-   后端已把回答生成与 SSE 连接解耦：切页、切标签、预览面板重建都不会让生成
-   中断，完整回答会写进数据库。前端回到问答页时轮询当前会话，直到最后一条
-   助手消息变成完整回答，避免停留在「本轮回答未完成」的占位状态。 */
+
 let refreshTimer = null;
 let refreshSig = "";
 let refreshTries = 0;
@@ -939,7 +927,7 @@ async function ensureChatFresh() {
       return;
     }
     if (currentChatId !== id) return;
-    // 只在内容变化时重建 DOM，避免轮询期间反复闪烁
+
     const sig = msgs.map((m) => `${m.id}:${(m.content || "").length}`).join("|");
     if (sig !== refreshSig) {
       refreshSig = sig;
@@ -947,24 +935,23 @@ async function ensureChatFresh() {
       scrollChat(true);
     }
     const last = msgs.length ? msgs[msgs.length - 1] : null;
-    // 只跟踪「刚刚发生」的这一轮：占位若是十几分钟前的历史记录，
-    // 后台任务早已结束，继续轮询只是白白打接口。
-    // 阈值要覆盖多轮续写 + 单轮 120s 超时，否则生成还没结束就被判成历史记录。
+
+
+
     if (last && last.created_at) {
       const ts = last.created_at > 1e12 ? last.created_at / 1000 : last.created_at;
       if (Date.now() / 1000 - ts > 900) return;
     }
     const done = last && last.role === "assistant" && !isIncompleteAnswer(last.content);
     refreshTries++;
-    // 约 7.5 分钟：自动续写最多 5 轮 × 单轮 120s 超时，切走期间后台仍可能在生成
+
     if (done || refreshTries >= 300) return;
     refreshTimer = setTimeout(tick, 1500);
   };
   await tick();
 }
 
-/* 首屏恢复上次会话：先校验会话是否仍存在（可能已被删除），并同步其绑定的知识库。
-   问答消息在后端流式开始时就已落库，因此中断的生成也能恢复出已有内容。 */
+
 async function restoreLastChat(chatId) {
   if (restoring) return;
   restoring = true;
@@ -992,9 +979,9 @@ async function restoreLastChat(chatId) {
 }
 
 async function openChat(chatId, kbId) {
-  stopActiveStream();  // 旧回答停止渲染，但请求继续，让后端把完整回答写进原会话
+  stopActiveStream();
   rememberChat(chatId);
-  // 会话绑定某个知识库：打开时同步切换当前知识库
+
   if (kbId != null && kbId !== currentKbId && KBS.some((k) => k.id === kbId)) {
     currentKbId = kbId;
     localStorage.setItem("kb_id", kbId);
@@ -1009,21 +996,21 @@ async function openChat(chatId, kbId) {
   scrollChat(true);
 }
 
-/* ================= 文档库 ================= */
+
 let docsTimer = null;
-let docsSeq = 0;   // 请求序号：切换知识库后丢弃迟到的旧响应，避免列表显示成别的库
-let DOCS = [];     // 当前列表快照：删除确认需要区分「文件夹来源 / 上传副本」
+let docsSeq = 0;
+let DOCS = [];
 
 async function loadDocs() {
   const seq = ++docsSeq;
   const q = currentKbId != null ? `?kb_id=${currentKbId}` : "";
   const docs = await api("/api/documents" + q);
-  if (seq !== docsSeq) return;  // 期间已切换知识库或发起了新请求
+  if (seq !== docsSeq) return;
   DOCS = docs;
   const tbody = $("#docs-tbody");
   tbody.innerHTML = "";
   $("#docs-empty").style.display = docs.length ? "none" : "block";
-  // 空表时连表头一起隐藏，避免留下一个空壳数据区
+
   $("#docs-table-wrap").style.display = docs.length ? "" : "none";
   let totalChunks = 0, done = 0;
   for (const d of docs) {
@@ -1065,7 +1052,7 @@ async function loadDocs() {
   if (hasProcessing) docsTimer = setTimeout(loadDocs, 2000);
 }
 
-/* ---------- 笔记双链：反链接面板 + 存量补解析 ---------- */
+
 async function openNoteLinks(docId) {
   const panel = $("#note-panel");
   $("#note-panel-title").textContent = "加载中…";
@@ -1108,7 +1095,7 @@ async function openNoteLinks(docId) {
 }
 $("#note-panel-close").addEventListener("click", () => $("#note-panel").classList.remove("show"));
 
-// 存量补解析：升级前上传的 .md 没有 note_title，点一次即可补齐双链（不重新向量化）
+
 $("#btn-notes").addEventListener("click", async () => {
   const btn = $("#btn-notes");
   btn.disabled = true;
@@ -1181,7 +1168,7 @@ function tbodyEvents() {
   });
 }
 
-/* 上传 */
+
 const zone = $("#upload-zone");
 zone.addEventListener("click", () => $("#file-input").click());
 zone.addEventListener("dragover", (e) => { e.preventDefault(); zone.classList.add("drag"); });
@@ -1218,12 +1205,12 @@ async function handleFiles(files) {
   }
 }
 
-/* ================= 知识图谱 ================= */
+
 let graphInited = false;
 let graphData = null;
 
-// 前八色保留原有视觉锚点，后续分类使用区分度更高的色相；超过色板时按黄金角
-// 生成新色相，避免实体一多就重新循环几种颜色、不同分类看起来完全同色。
+
+
 const GRAPH_COLORS = [
   "#4f8cff", "#3dd68c", "#e7c25f", "#f472b6", "#a78bfa", "#fb923c", "#2dd4bf", "#e879f9",
   "#f87171", "#38bdf8", "#a3e635", "#c084fc", "#fbbf24", "#34d399", "#60a5fa", "#f0abfc",
@@ -1325,8 +1312,7 @@ function highlightGraphCategory(categoryName) {
   applyGraphFocus(keep, keepLinks);
 }
 
-/* ECharts（约 1MB）只有图谱视图用得到，首屏不加载：
-   切到图谱视图时才注入 <script>，重复调用复用同一个加载 Promise。 */
+
 let echartsPromise = null;
 function loadECharts() {
   if (window.echarts) return Promise.resolve();
@@ -1336,7 +1322,7 @@ function loadECharts() {
       s.src = "/static/echarts.min.js";
       s.onload = () => resolve();
       s.onerror = () => {
-        echartsPromise = null;  // 允许网络恢复后重试
+        echartsPromise = null;
         reject(new Error("图表库 echarts.min.js 加载失败，请刷新重试"));
       };
       document.head.appendChild(s);
@@ -1361,7 +1347,7 @@ async function initGraph() {
       if (params.dataType === "node") highlightNodeNeighborhood(params.name);
     });
     graphChart.on("mouseout", clearGraphHighlight);
-    // resize 高频触发，每帧合并一次；直接调会强制同步重排
+
     let resizeRaf = 0;
     window.addEventListener("resize", () => {
       cancelAnimationFrame(resizeRaf);
@@ -1373,7 +1359,7 @@ async function initGraph() {
 }
 
 async function refreshGraph(q = "") {
-  if (!graphChart) return;  // 图表库尚未加载成功时（如 initGraph 失败），直接跳过渲染
+  if (!graphChart) return;
   clearGraphHighlight();
   const kbq = currentKbId != null ? "&kb_id=" + currentKbId : "";
   const [stats, data] = await Promise.all([
@@ -1436,8 +1422,8 @@ $("#graph-search").addEventListener("keydown", (e) => {
   if (e.key === "Enter") refreshGraph(e.target.value.trim());
 });
 
-// 图解读：展示「AI 实际读到的图」——实体档案、多跳路径与社群，
-// 用于调参和解释「为什么回答里会提到某条间接关系」。
+
+
 $("#graph-read-btn").addEventListener("click", async () => {
   const out = $("#graph-read-out");
   const q = $("#graph-read-q").value.trim();
@@ -1455,7 +1441,7 @@ $("#graph-read-q").addEventListener("keydown", (e) => {
   if (e.key === "Enter") $("#graph-read-btn").click();
 });
 
-// 重建双链：批量导入笔记后手动补挂反链接（上传流程已自动触发，这里给个显式入口）
+
 $("#graph-relink").addEventListener("click", async () => {
   const r = await api("/api/notes/relink", {
     method: "POST",
@@ -1500,10 +1486,10 @@ async function openEntity(entityId) {
 }
 $("#entity-close").addEventListener("click", () => $("#entity-panel").classList.remove("show"));
 
-/* ================= 设置 ================= */
+
 let PRESETS = {};
-let SAVED_KEY_PROVIDERS = {};   // 后端按提供商归档的 Key 名单（只有 provider 名，无密钥）
-let DATA_MODELS = { llm: [], emb: [], rr: [], ocr: [] };  // 「探测模型」拿到的模型能力
+let SAVED_KEY_PROVIDERS = {};
+let DATA_MODELS = { llm: [], emb: [], rr: [], ocr: [] };
 const PREFIX_SECTION = { llm: "llm", emb: "embedding", rr: "rerank", ocr: "ocr" };
 
 function modelCapability(pfx, modelId) {
@@ -1512,7 +1498,7 @@ function modelCapability(pfx, modelId) {
   return (DATA_MODELS[pfx] || []).find((m) => m.id === id) || null;
 }
 
-/* 选中模型的能力说明：上下文窗口 / 输出上限，推测值会明确标注 */
+
 function renderModelHint(pfx) {
   const hint = document.getElementById(pfx + "-model-hint");
   if (!hint) return;
@@ -1520,7 +1506,7 @@ function renderModelHint(pfx) {
   const m = modelCapability(pfx, input ? input.value : "");
   const bits = [];
   if (pfx === "llm") {
-    // LLM 以设置里的数值为准（可手改，也是实际生效的值）
+
     const ctx = clampInt($("#llm-context-length").value, 0, 20000000, 0);
     const out = clampInt($("#llm-max-output").value, 0, 1000000, 0);
     if (ctx) {
@@ -1536,17 +1522,17 @@ function renderModelHint(pfx) {
   hint.innerHTML = bits.join(" · ");
 }
 
-/* 把探测到的原生能力写进 LLM 的设置项，生成长度与检索规模会按它自动调整 */
+
 function applyModelCapability(pfx, modelId) {
   const m = modelCapability(pfx, modelId);
   if (!m || pfx !== "llm") return;
   if (m.context_length) $("#llm-context-length").value = m.context_length;
-  else $("#llm-context-length").value = 0;  // 服务商未报告时不能沿用上一个模型的 128K 等旧值
+  else $("#llm-context-length").value = 0;
   if (m.max_output_tokens) $("#llm-max-output").value = m.max_output_tokens;
   syncMaxTokensUI();
 }
 
-/* 「自动生成长度」：勾选时按原生上下文窗口推导，输入框只做展示 */
+
 function syncMaxTokensUI() {
   const auto = $("#cfg-max-tokens-auto").checked;
   const el = $("#cfg-max-tokens");
@@ -1566,10 +1552,10 @@ function syncMaxTokensUI() {
     + "）。取消勾选后可手填。";
 }
 
-/* 探测模型：先保存（探测走已保存的 URL/Key，打码 Key 不必在浏览器还原），再读 /models */
-let AUTO_PROBED = {};   // pfx -> 已自动探测过的 "base_url|api_key" 签名
 
-/* 用探测结果渲染模型下拉：空列表时退回自由输入框 */
+let AUTO_PROBED = {};
+
+
 function renderModelSelect(pfx) {
   const sel = document.getElementById(pfx + "-model-select");
   const input = document.getElementById(pfx + "-model");
@@ -1584,8 +1570,8 @@ function renderModelSelect(pfx) {
   }
   const cur = input.value.trim();
   const inList = list.some((m) => m.id === cur);
-  // 当前模型不在探测结果里（手填的名字 / 列表里没有）：保留成一项，不能让输入框
-  // 被隐藏后「模型名看不见了」
+
+
   const curOpt = cur && !inList
     ? `<option value="${escapeHtml(cur)}">${escapeHtml(cur)}（当前值）</option>`
     : "";
@@ -1671,7 +1657,7 @@ async function loadSettings() {
     if (keyEl.dataset.originalPlaceholder) keyEl.placeholder = keyEl.dataset.originalPlaceholder;
     $("#" + pfx + "-model").value = c.model || "";
     applyPreset(pfx, c.provider, false);
-    // 保存后重新加载时保留刚才探测到的下拉列表，不用再点一次「探测模型」
+
     renderModelSelect(pfx);
     renderModelHint(pfx);
   }
@@ -1686,13 +1672,13 @@ async function loadSettings() {
   $("#cfg-topk").value = rc.top_k || 6;
   $("#cfg-hops").value = rc.graph_hops || 2;
   $("#cfg-native-context").checked = rc.use_native_context !== false;
-  // 老配置里存着 4096 之类的正数 → 视为手动值；只有「0 + auto」才是按原生窗口推导
+
   const llmCfg = cfg.llm || {};
   $("#llm-context-length").value = llmCfg.context_length || 0;
   $("#llm-max-output").value = llmCfg.max_output_tokens || 0;
   renderModelHint("llm");
   $("#cfg-max-tokens-auto").checked = !!llmCfg.max_tokens_auto && !llmCfg.max_tokens;
-  // 0 是合法值（不传字段），不能用 `|| 4096` 兜底，否则用户填的 0 会被改回 4096
+
   $("#cfg-max-tokens").value = llmCfg.max_tokens == null ? 0 : llmCfg.max_tokens;
   syncMaxTokensUI();
   $("#cfg-max-cont").value = llmCfg.max_continuations == null ? 4 : llmCfg.max_continuations;
@@ -1706,9 +1692,9 @@ async function loadSettings() {
   $("#onto-entity-types").value = onto.entity_types || "";
   $("#onto-relation-types").value = onto.relation_types || "";
   $("#onto-filter-search").checked = !!onto.filter_search;
-  // 进入设置页时按开关状态折叠/展开 rr / OCR / 本体字段区
+
   syncToggleFields();
-  // 记下当前 URL+Key：进入设置页时不该因为「字段失焦」就自动探测一遍
+
   ["llm", "emb", "rr", "ocr"].forEach((pfx) => {
     AUTO_PROBED[pfx] = ($("#" + pfx + "-base-url").value.trim() + "|"
       + $("#" + pfx + "-api-key").value).trim();
@@ -1718,11 +1704,11 @@ async function loadSettings() {
 function applyPreset(pfx, providerKey, clearKey = true) {
   const p = PRESETS[providerKey];
   if (!p) return;
-  // 只在用户主动切换预设时覆盖 Base URL：页面加载时的 applyPreset(..., false)
-  // 不能把用户手填的地址（如 Ollama 跑在别的机器上）冲回默认值
-  // 切到「自定义」时预设的 base_url / model 是空串，也要清空，否则会残留上一家的值
+
+
+
   if (clearKey) $("#" + pfx + "-base-url").value = p.base_url || "";
-  // 用户主动切换提供商：上一家的探测结果全部失效，回到自由输入
+
   if (clearKey) {
     DATA_MODELS[pfx] = [];
     renderModelSelect(pfx);
@@ -1743,7 +1729,7 @@ function applyPreset(pfx, providerKey, clearKey = true) {
   const defModel = p[defKey];
   if (clearKey) modelField.value = defModel || "";
 
-  // 快速填入按钮随预设重建：原来写死硅基流动的模型名，切到 Ollama 就全点错了
+
   const quickBox = document.getElementById(pfx + "-quick");
   if (quickBox) {
     const label = document.getElementById(pfx + "-quick-label");
@@ -1772,13 +1758,13 @@ function applyPreset(pfx, providerKey, clearKey = true) {
   }
 }
 
-// ocr 曾经漏在这份名单外，导致 OCR 卡片切换提供商时 Base URL 与模型名都不跟着变
+
 ["llm", "emb", "rr", "ocr"].forEach((pfx) => {
   $("#" + pfx + "-provider").addEventListener("change", (e) => {
     const prov = e.target.value;
     applyPreset(pfx, prov, true);
-    // 后端按 provider 分别记住了每家的 Key。有记录时回填打码占位，
-    // 保存时服务端据此取回真实 Key，切换回来不必重新输入；没有记录才清空。
+
+
     const keyEl = $("#" + pfx + "-api-key");
     if (!keyEl.dataset.originalPlaceholder) keyEl.dataset.originalPlaceholder = keyEl.placeholder;
     const saved = (SAVED_KEY_PROVIDERS[PREFIX_SECTION[pfx]] || []).includes(prov);
@@ -1793,7 +1779,7 @@ function applyPreset(pfx, providerKey, clearKey = true) {
   });
 });
 
-/* 探测模型按钮 + 模型名手输后的能力提示 */
+
 ["llm", "emb", "rr", "ocr"].forEach((pfx) => {
   const btn = document.getElementById(pfx + "-discover");
   if (btn) btn.addEventListener("click", () => discoverModels(pfx, PREFIX_SECTION[pfx]));
@@ -1804,8 +1790,8 @@ function applyPreset(pfx, providerKey, clearKey = true) {
       renderModelHint(pfx);
     });
   }
-  // 填完 Base URL / API Key 就自动探测一次：用户不必先想到去点按钮。
-  // 只在「这对 URL+Key 还没探测过」时触发，避免每次失焦都打网络请求。
+
+
   ["base-url", "api-key"].forEach((suffix) => {
     const el = document.getElementById(pfx + "-" + suffix);
     if (!el) return;
@@ -1813,7 +1799,7 @@ function applyPreset(pfx, providerKey, clearKey = true) {
       const base = $("#" + pfx + "-base-url").value.trim();
       const key = $("#" + pfx + "-api-key").value;
       if (!/^https?:\/\//i.test(base)) return;
-      // 云端服务没有 Key 必然 401，不必白发一次请求；本地服务允许空 Key
+
       const isLocal = /\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(base);
       if (!key && !isLocal) return;
       const sig = (base + "|" + key).trim();
@@ -1849,10 +1835,9 @@ $("#emb-test").addEventListener("click", () => testConn("emb", "embedding"));
 $("#rr-test").addEventListener("click", () => testConn("rr", "rerank"));
 $("#ocr-test").addEventListener("click", () => testConn("ocr", "ocr"));
 
-/* 模型名快捷填入按钮：由 applyPreset 按当前预设的模型列表动态生成，
-   不再写死具体模型名（否则切到 Ollama / 自定义时会点到别的服务商的模型） */
 
-/* OCR 状态影响上传提示：关闭时明确告知扫描件无法解析 */
+
+
 function updateOcrTip() {
   const on = $("#ocr-enabled").checked;
   const maxPages = $("#ocr-max-pages").value || 50;
@@ -1864,8 +1849,7 @@ function updateOcrTip() {
   tip.style.color = on ? "var(--muted)" : "var(--red)";
 }
 
-/* 折叠随开关：重排序 / OCR / 自定义本体关闭时整块字段不展示，
-   表单密度跟随实际启用的功能，而不是摆着一屏永远用不到的配置 */
+
 function syncToggleFields() {
   const rrOn = $("#rr-enabled").checked;
   $("#rr-fields").style.display = rrOn ? "" : "none";
@@ -1900,7 +1884,7 @@ async function saveSettings(showToast = true) {
       base_url: $("#llm-base-url").value.trim(),
       api_key: $("#llm-api-key").value,
       model: $("#llm-model").value.trim(),
-      // 自动模式存 0 + auto=true：后端按 context_length / max_output_tokens 推导
+
       max_tokens: autoTokens ? 0 : clampInt($("#cfg-max-tokens").value, 0, 262144, 4096),
       max_tokens_auto: autoTokens,
       max_continuations: clampInt($("#cfg-max-cont").value, 0, 10, 4),
@@ -1957,7 +1941,7 @@ async function saveSettings(showToast = true) {
 }
 $("#btn-save-settings").addEventListener("click", () => saveSettings(true));
 
-/* ================= 检索调试 ================= */
+
 $("#btn-debug").addEventListener("click", () => {
   $("#debug-modal").classList.add("show");
   $("#debug-query").focus();
@@ -1971,7 +1955,7 @@ $("#debug-query").addEventListener("keydown", (e) => {
   if (e.key === "Enter") runDebug();
 });
 
-/* 本体（Ontology）教程弹窗 */
+
 $("#onto-help").addEventListener("click", () => {
   $("#onto-help-modal").classList.add("show");
 });
@@ -1980,7 +1964,7 @@ $("#onto-help-modal").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) $("#onto-help-modal").classList.remove("show");
 });
 
-/* ESC：关闭最上层的弹窗（教程 → 调试）/ 实体面板 */
+
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   const helpModal = $("#onto-help-modal");
@@ -2048,22 +2032,22 @@ async function runDebug() {
   }
 }
 
-/* ================= 状态栏 ================= */
+
 async function loadKbStatus() {
   try {
     const kbId = currentKbId;
     const kbq = kbId != null ? "?kb_id=" + kbId : "";
     const docs = await api("/api/documents" + kbq);
     const stats = await api("/api/graph/stats" + kbq);
-    if (kbId !== currentKbId) return;  // 期间切换了知识库，旧统计不再写入状态栏
+    if (kbId !== currentKbId) return;
     const ready = docs.filter((d) => d.status === "done").length;
     $("#kb-status").textContent = `知识库「${kbNameOf(kbId)}」：${ready}/${docs.length} 份文档就绪 · 图谱 ${stats.entities} 实体/${stats.relations} 关系` +
       (stats.notes ? ` · ${stats.notes} 篇笔记/${stats.links} 条双链` : "");
   } catch (e) {}
 }
 
-/* ================= 初始化 ================= */
-/* 联网搜索开关：记住上次状态 */
+
+
 const webSearchEl = $("#web-search");
 webSearchEl.checked = localStorage.getItem("web_search") === "1";
 webSearchEl.addEventListener("change", () => {
@@ -2081,14 +2065,14 @@ $("#chat-input").addEventListener("input", function () {
     toast("加载知识库失败：" + e.message, false);
   }
   loadKbStatus();
-  // 恢复上次打开的会话：页面刷新 / 预览面板重建后内存状态会全部丢失，
-  // 但问答消息在后端已落库，持久化了 chat_id 就能把记录取回来。
+
+
   const savedChatId = parseInt(localStorage.getItem(CHAT_ID_KEY) || "", 10);
   if (Number.isFinite(savedChatId) && savedChatId > 0) await restoreLastChat(savedChatId);
-  // 页面重建时后台可能仍在生成：轮询到完整回答出现为止
+
   if (currentChatId != null && lastBotIncomplete()) ensureChatFresh();
-  // 会话列表 / OCR 提示不是首屏必需内容，延到主线程空闲再取，
-  // 避免启动阶段与首帧渲染挤在一起形成长任务
+
+
   const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 120));
   idle(() => {
     loadChatList();

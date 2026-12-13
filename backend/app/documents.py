@@ -1,19 +1,19 @@
-"""文档解析与分块：支持 PDF / Word / Markdown / TXT / 图片（扫描件走 OCR）。"""
+
 import asyncio
 import re
 from pathlib import Path
 
 from . import db
 
-# 可直接 OCR 的图片格式
+
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 
 
-# ---------------- 纯文本类 ----------------
+
 
 
 def extract_text(path: Path) -> str:
-    """不涉及 OCR 的同步解析（docx / md / txt）。PDF 请用 extract_pdf_pages。"""
+
     suffix = path.suffix.lower()
     if suffix in (".docx",):
         import docx
@@ -25,20 +25,20 @@ def extract_text(path: Path) -> str:
                 parts.append(" | ".join(c.text.strip() for c in row.cells))
         return "\n".join(parts)
     if suffix in (".md", ".markdown", ".txt", ""):
-        # Windows 记事本保存的文本可能带 UTF-8 BOM 或是 GBK/ANSI 编码。
-        # 直接用 utf-8 读会留下 BOM 字符（污染首个分块与实体名），GBK 文件则整篇乱码。
+
+
         raw = path.read_bytes()
-        if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):   # 带 BOM 的 UTF-16
+        if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
             return raw.decode("utf-16", errors="ignore")
         try:
-            return raw.decode("utf-8-sig")          # utf-8-sig 会自动去掉 BOM
+            return raw.decode("utf-8-sig")
         except UnicodeDecodeError:
             return raw.decode("gb18030", errors="ignore")
     raise ValueError(f"不支持的文件类型：{suffix}（支持 pdf/docx/md/txt/png/jpg）")
 
 
 def pdf_page_texts(path: Path) -> list:
-    """用 pypdf 逐页抽取文字层。扫描件没有文字层，返回的基本是空串。"""
+
     from pypdf import PdfReader
 
     reader = PdfReader(str(path))
@@ -51,11 +51,11 @@ def pdf_page_texts(path: Path) -> list:
     return pages
 
 
-# ---------------- 图片预处理与 OCR ----------------
+
 
 
 def _prepare_image(raw: bytes, max_side: int = 2000) -> bytes:
-    """统一转 JPEG 并限制长边，避免手机拍照原图过大导致请求超限或费用暴涨。"""
+
     from io import BytesIO
 
     from PIL import Image
@@ -71,12 +71,12 @@ def _prepare_image(raw: bytes, max_side: int = 2000) -> bytes:
         img.save(buf, format="JPEG", quality=88, optimize=True)
         return buf.getvalue()
     except Exception:
-        return raw  # 解码失败就原样送，让上层拿到明确的接口报错
+        return raw
 
 
 def _render_pdf_page(path: Path, index: int, dpi: int) -> bytes:
-    """把 PDF 指定页渲染成 PNG 字节。"""
-    import pymupdf  # PyMuPDF ≥1.24；旧版的 fitz 已弃用
+
+    import pymupdf
 
     doc = pymupdf.open(str(path))
     try:
@@ -88,11 +88,11 @@ def _render_pdf_page(path: Path, index: int, dpi: int) -> bytes:
 
 
 async def _ocr_pages(path: Path, indexes: list, dpi: int, on_progress=None) -> tuple:
-    """并发 OCR 指定页，返回 ({页序号: 文本}, {页序号: 错误})。单页失败不中断整份文档。"""
+
     from .providers import ProviderError, ocr_image
 
     out, errors = {}, {}
-    sem = asyncio.Semaphore(3)  # 免费档常有并发限制，3 路比较稳
+    sem = asyncio.Semaphore(3)
     done = 0
     total = len(indexes)
     lock = asyncio.Lock()
@@ -108,7 +108,7 @@ async def _ocr_pages(path: Path, indexes: list, dpi: int, on_progress=None) -> t
             except ProviderError as e:
                 async with lock:
                     errors[idx] = str(e)
-            except Exception as e:  # 渲染失败等
+            except Exception as e:
                 async with lock:
                     errors[idx] = f"{type(e).__name__}: {e}"
             async with lock:
@@ -124,19 +124,15 @@ async def _ocr_pages(path: Path, indexes: list, dpi: int, on_progress=None) -> t
 
 
 def _detect_needs_ocr(page_texts: list, min_chars: int) -> list:
-    """返回需要 OCR 的页序号：文字层过少的页。"""
+
     return [i for i, t in enumerate(page_texts) if len(re.sub(r"\s", "", t or "")) < min_chars]
 
 
-# ---------------- 统一入口 ----------------
+
 
 
 async def extract_any(path: Path, cfg: dict, on_progress=None) -> tuple:
-    """解析任意受支持文件，返回 (文本, 说明信息)。
 
-    PDF 策略：先抽文字层；文字过少的页视为扫描页，在启用 OCR 时逐页识别。
-    这样文字型 PDF 零额外开销，混合型（部分页扫描）只 OCR 缺文字的页。
-    """
     suffix = path.suffix.lower()
     ocr_cfg = cfg.get("ocr") or {}
     ocr_on = bool(ocr_cfg.get("enabled"))
@@ -144,7 +140,7 @@ async def extract_any(path: Path, cfg: dict, on_progress=None) -> tuple:
     dpi = int(ocr_cfg.get("dpi") or 150)
     max_pages = int(ocr_cfg.get("max_pages") or 50)
 
-    # ---- 图片：整张走 OCR ----
+
     if suffix in IMAGE_SUFFIXES:
         if not ocr_on:
             raise ValueError("这是图片文件，需要文字识别（OCR）。请在「模型设置」页启用 OCR 后重试")
@@ -156,7 +152,7 @@ async def extract_any(path: Path, cfg: dict, on_progress=None) -> tuple:
             raise ValueError("OCR 未识别到文字，图片可能过于模糊或没有文字")
         return text, "图片 OCR"
 
-    # ---- PDF ----
+
     if suffix == ".pdf":
         page_texts = await asyncio.to_thread(pdf_page_texts, path)
         need = _detect_needs_ocr(page_texts, min_chars)
@@ -189,17 +185,17 @@ async def extract_any(path: Path, cfg: dict, on_progress=None) -> tuple:
             note += f"，超过 max_pages 跳过 {skipped} 页"
         return "\n".join(parts), note
 
-    # ---- 其他文本类 ----
+
     return await asyncio.to_thread(extract_text, path), ""
 
 
-# 中文句子结束符优先切分
+
 _SENT_SPLIT = re.compile(r"(?<=[。！？!?；;\n])")
 _PARA_SPLIT = re.compile(r"\n\s*\n")
 
 
 def _split_long(text: str, target: int) -> list:
-    """对超长段落做句子级累积，硬切时带 overlap。"""
+
     out, cur = [], ""
     for sent in _SENT_SPLIT.split(text):
         if not sent.strip():
@@ -219,7 +215,7 @@ def _split_long(text: str, target: int) -> list:
 
 
 def chunk_text(text: str, target: int = 500, overlap_reserved: bool = True) -> list:
-    """段落聚合 + 句子级兜底的目标分块。返回字符串列表。"""
+
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     if not text:
@@ -245,7 +241,7 @@ def chunk_text(text: str, target: int = 500, overlap_reserved: bool = True) -> l
 
 
 async def process_document(doc_id: int, build_graph: bool = None):
-    """后台任务：解析（含 OCR）→ 笔记双链解析 → 分块 → 向量化入库 →（可选）图谱构建。"""
+
     from . import config, graph, notes
     from .providers import embed_texts, ProviderError
 
@@ -256,8 +252,8 @@ async def process_document(doc_id: int, build_graph: bool = None):
         cfg = config.get_settings()
         if build_graph is None:
             build_graph = cfg.get("graph", {}).get("build_on_upload", True)
-        # 幂等：先清掉该文档可能残留的分块/关系。重复触发解析（例如处理中又点了
-        # 「重解析」）时，否则会把新分块追加到旧分块之后，造成重复入库。
+
+
         db.reset_document_for_reprocess(doc_id)
         db.update_document(doc_id, status="processing", stage="解析文档", error="")
 
@@ -268,19 +264,19 @@ async def process_document(doc_id: int, build_graph: bool = None):
 
         text, note = await extract_any(path, cfg, on_progress=on_progress)
 
-        # Obsidian 风格 Markdown：解析 frontmatter / 双链 / 标签。
-        # frontmatter 只作为元信息，不进正文分块（否则 YAML 头会污染向量与引用展示）；
-        # 标题会补进首个分块，避免「查询里只写笔记名、正文没出现标题」导致召回失败。
+
+
+
         note_info = None
         body = text
         if notes.is_note(path):
             _fm, body = notes.parse_frontmatter(text)
-            # 原始文件名而非磁盘路径：磁盘文件名带 {doc_id}_ 前缀
+
             note_info = notes.sync_note(doc_id, path, text, body=body, source_name=doc["filename"])
 
         chunks = chunk_text(body)
-        # 兜底：页面级清洗（OCR 出口）漏掉的复读幻觉（'.1.1.1…'、'麻麻麻…'）到
-        # 分块这一步整体丢弃——这种块只会污染向量与引用，没有任何检索价值。
+
+
         from .providers import is_degenerate_text
         chunks = [c for c in chunks if not is_degenerate_text(c)]
         if not chunks:
@@ -305,8 +301,8 @@ async def process_document(doc_id: int, build_graph: bool = None):
                 triple_count = await graph.build_graph_for_doc(doc_id)
                 db.update_document(doc_id, triple_count=triple_count)
             except Exception as e:
-                # 分块与向量已入库，图谱失败不应整体判失败：标记完成并留错误说明，
-                # 用户可随后对该文档单独点「建图谱」重试，不必重新解析
+
+
                 db.update_document(doc_id, status="done", stage="",
                                    error=f"文档已入库，但知识图谱构建失败：{str(e)[:300]}")
                 return
@@ -316,3 +312,22 @@ async def process_document(doc_id: int, build_graph: bool = None):
         db.update_document(doc_id, status="error", error=f"模型调用失败：{e}")
     except Exception as e:
         db.update_document(doc_id, status="error", error=str(e)[:500])
+
+# >>> fast-anything: app.documents.chunk_text >>>
+# Uses the verified Rust port. FAST_ANYTHING_DISABLE=1 runs the Python above instead.
+# Undo with:  fast-anything disable app.documents.chunk_text
+def _fast_anything_load():
+    import os, sys
+    if os.environ.get("FAST_ANYTHING_DISABLE"):
+        return None
+    lib = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.fast/lib"))
+    if lib not in sys.path:
+        sys.path.append(lib)
+    try:
+        from fa_app_documents_chunk_text import chunk_text
+    except ImportError:
+        return None
+    return chunk_text
+chunk_text = _fast_anything_load() or chunk_text
+del _fast_anything_load
+# <<< fast-anything: app.documents.chunk_text <<<

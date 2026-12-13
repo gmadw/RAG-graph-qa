@@ -1,4 +1,4 @@
-"""SQLite 存储层：文档、分块向量、知识图谱、笔记双链、会话、设置。"""
+
 import os
 import sqlite3
 import json
@@ -6,7 +6,7 @@ import threading
 import time
 from pathlib import Path
 
-# 数据目录支持环境变量覆盖：单元测试隔离临时库、容器部署挂载持久卷都靠它。
+
 DATA_DIR = Path(os.environ.get("RAG_DATA_DIR") or (Path(__file__).resolve().parent.parent / "data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 UPLOAD_DIR = DATA_DIR / "uploads"
@@ -15,12 +15,7 @@ DB_PATH = DATA_DIR / "app.db"
 
 
 def kb_upload_dir(kb_id) -> Path:
-    """知识库独占的落盘目录：uploads/kb_{id}/。
 
-    所有库共用一个目录时，只靠文件名里的 doc_id 前缀防重名并不可靠：
-    doc_id 仅在单个数据库内唯一，重建库 / 换数据目录 / 从备份恢复后编号从头开始，
-    新文件会静默覆盖别库的同编号文件，读原文件（重解析、笔记补链）时就串库了。
-    """
     name = f"kb_{kb_id}" if kb_id is not None else "kb_unassigned"
     d = UPLOAD_DIR / name
     d.mkdir(parents=True, exist_ok=True)
@@ -28,17 +23,17 @@ def kb_upload_dir(kb_id) -> Path:
 
 
 def document_path_for(kb_id, doc_id, filename: str) -> Path:
-    """文档在磁盘上的规范路径（按知识库分目录，文件名保留 doc_id 前缀）。"""
+
     return kb_upload_dir(kb_id) / f"{doc_id}_{Path(filename or 'upload').name}"
 
 
 def document_path(doc) -> Path:
-    """托管副本路径（仅上传型文档；文件夹来源请用 resolve_document_path）。"""
+
     return document_path_for(doc.get("kb_id"), doc["id"], doc.get("filename"))
 
 
 def legacy_document_path(doc_or_id, filename: str = None) -> Path:
-    """升级前的平铺路径 uploads/{doc_id}_{name}，仅用于兼容读取与迁移。"""
+
     if isinstance(doc_or_id, dict):
         doc_id, filename = doc_or_id["id"], doc_or_id.get("filename")
     else:
@@ -47,7 +42,7 @@ def legacy_document_path(doc_or_id, filename: str = None) -> Path:
 
 
 def resolve_document_path(doc) -> Path:
-    """读取原始文件：文件夹来源直接用用户原位文件，其余走托管目录（兼容老平铺路径）。"""
+
     source = (doc.get("source_path") or "").strip()
     if source:
         return Path(source)
@@ -59,13 +54,9 @@ def resolve_document_path(doc) -> Path:
 
 
 def migrate_legacy_uploads() -> int:
-    """把升级前平铺在 uploads/ 下的文件按数据库归属移入各知识库目录。
 
-    幂等且不破坏数据：目标已存在就跳过（绝不覆盖），只移动数据库里有记录的
-    文件；没有文档记录的孤儿文件留在原处，避免误挪或误删用户文件。
-    """
     moved = 0
-    # 文件夹来源的文档从未复制进 uploads，不参与迁移
+
     rows = get_conn().execute(
         "SELECT id,kb_id,filename FROM documents WHERE COALESCE(source_path,'')=''"
     ).fetchall()
@@ -84,15 +75,15 @@ def migrate_legacy_uploads() -> int:
     return moved
 
 _local = threading.local()
-# 全局写锁：串行化后台处理任务，避免 SQLite 写冲突。
-# 必须是 RLock：upsert_entity 持锁调用 bump_entity_mention 等同线程嵌套获取，Lock 会死锁。
+
+
 write_lock = threading.RLock()
 
-# SQLite 默认最多 999 个绑定变量；所有 IN (...) 查询都按此分批，
-# 稠密图谱一跳扩展时实体数很容易越界。
+
+
 _SQLITE_MAX_VARS = 900
-# graph_data 的 links 查询同时使用 head_id IN (...) 与 tail_id IN (...)，
-# 绑定变量是 2N；400 个实体留出余量，始终低于 SQLite 999 变量上限。
+
+
 MAX_GRAPH_ENTITIES = 400
 
 
@@ -103,11 +94,7 @@ def in_batches(values, size=_SQLITE_MAX_VARS):
 
 
 def like_escape(s) -> str:
-    """转义 LIKE 通配符，必须配合 SQL 的 ESCAPE '\\' 使用。
 
-    实体名含 % 或 _ 时，不转义会让 LIKE 退化成「匹配任意内容」而命中全表。
-    项目里曾同时存在手写转义与未转义写法，这里统一口径。
-    """
     return str(s or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
@@ -241,10 +228,10 @@ def get_conn() -> sqlite3.Connection:
     if conn is None:
         conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
         conn.row_factory = sqlite3.Row
-        # journal_mode=WAL 是数据库级持久设置，只在 init_db 里设一次；
-        # 每条新连接重复执行时，若别的连接正持有事务会抛 database is locked。
+
+
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA synchronous=NORMAL")  # WAL 下逐条 commit 不再每次 fsync
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=30000")
         _local.conn = conn
     return conn
@@ -254,7 +241,7 @@ def init_db():
     with write_lock:
         conn = get_conn()
         conn.execute("PRAGMA journal_mode=WAL")
-        # 老库先补列：SCHEMA 里的 CREATE INDEX 依赖新列，必须在 executescript 之前
+
         _migrate(conn)
         conn.executescript(SCHEMA)
         _seed_default_kb(conn)
@@ -265,7 +252,7 @@ def init_db():
 
 
 def _migrate(conn):
-    """老版本数据库的列迁移（CREATE TABLE IF NOT EXISTS 不会给已存在的表加列）。"""
+
     tables = {r["name"] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'"
     ).fetchall()}
@@ -305,7 +292,7 @@ def _migrate(conn):
 
 
 def _seed_default_kb(conn):
-    """确保至少存在一个知识库，并让历史遗留数据（kb_id 为空）归入默认知识库。"""
+
     row = conn.execute("SELECT id FROM knowledge_bases ORDER BY id LIMIT 1").fetchone()
     if row is None:
         cur = conn.execute(
@@ -320,10 +307,10 @@ def _seed_default_kb(conn):
     conn.commit()
 
 
-# ---------------- settings ----------------
 
-# 配置读缓存的失效钩子：由 config 模块注册。放在 db 层是为了让测试/迁移脚本
-# 直接调用 set_setting() 时缓存也能失效，同时避免 config 与 db 循环导入。
+
+
+
 _settings_invalidators = []
 
 
@@ -359,7 +346,7 @@ def set_setting(key: str, value):
                 pass
 
 
-# ---------------- 知识库 ----------------
+
 
 def create_kb(name: str, description: str = "", source_dir: str = "") -> int:
     with write_lock:
@@ -417,8 +404,7 @@ def count_kbs() -> int:
 
 
 def delete_kb(kb_id: int) -> int:
-    """删除知识库及其全部文档/分块/图谱关系，返回删除的文档数。
-    该库的会话改挂到剩余的第一个知识库（或置空）。"""
+
     with write_lock:
         conn = get_conn()
         doc_ids = [r["id"] for r in conn.execute(
@@ -439,7 +425,7 @@ def delete_kb(kb_id: int) -> int:
 
 
 def entity_ids_in_kb(kb_id) -> set:
-    """参与该知识库任何关系的实体 id 集合（用于图谱实体链接过滤）。"""
+
     if not kb_id:
         return set()
     rows = get_conn().execute(
@@ -452,7 +438,7 @@ def entity_ids_in_kb(kb_id) -> set:
     return {r["id"] for r in rows}
 
 
-# ---------------- documents ----------------
+
 
 def insert_document(filename: str, filetype: str, size: int, content_hash: str = "",
                     kb_id: int = None, source_path: str = "", source_mtime: float = 0) -> int:
@@ -465,12 +451,12 @@ def insert_document(filename: str, filetype: str, size: int, content_hash: str =
              source_path or "", source_mtime or 0, time.time()),
         )
         conn.commit()
-    invalidate_search_cache()  # 文档归属映射变化，向量缓存内的 kb 过滤需重建
+    invalidate_search_cache()
     return cur.lastrowid
 
 
 def find_document_by_hash(content_hash: str, kb_id: int = None):
-    """按内容 hash 查同一知识库内已存在的文档（用于上传去重）。"""
+
     if not content_hash:
         return None
     if kb_id is None:
@@ -496,8 +482,8 @@ def update_document(doc_id: int, **fields):
         conn = get_conn()
         conn.execute(f"UPDATE documents SET {cols} WHERE id=?", (*fields.values(), doc_id))
         conn.commit()
-    # 文档换了知识库时，向量缓存里按 doc_id 预计算的 kb 归属必须重建，
-    # 否则知识库隔离会继续按旧归属过滤。
+
+
     if "kb_id" in fields:
         invalidate_search_cache()
 
@@ -523,16 +509,13 @@ def get_document(doc_id: int):
 
 
 def clear_doc_relations(doc_id: int):
-    """清空某文档的全部三元组与孤儿实体（用于图谱重建，防止数据叠加）。
 
-    笔记双链边（kind='wikilink'）也一并清掉，随后由 notes.link_notes 重建。
-    """
     with write_lock:
         conn = get_conn()
         conn.execute("DELETE FROM relations WHERE doc_id=?", (doc_id,))
         conn.execute(
-            # NOT IN 子查询一旦含 NULL 就恒为 NULL，孤儿实体会永远清不掉；
-            # NOT EXISTS 不受 NULL 影响，且能利用 head/tail 索引。
+
+
             "DELETE FROM entities WHERE NOT EXISTS "
             "(SELECT 1 FROM relations r WHERE r.head_id=entities.id OR r.tail_id=entities.id)"
         )
@@ -540,21 +523,21 @@ def clear_doc_relations(doc_id: int):
 
 
 def reset_document_for_reprocess(doc_id: int):
-    """清空分块与图谱关系并重置状态，用于重新解析（例如启用 OCR 后重跑扫描件）。"""
+
     with write_lock:
         conn = get_conn()
-        # 分块重建后 chunk id 全部失效，对应的反馈记录也要一并清掉，避免脏数据长期影响排序
+
         conn.execute(
             "DELETE FROM feedback WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id=?)",
             (doc_id,),
         )
         conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
         conn.execute("DELETE FROM relations WHERE doc_id=?", (doc_id,))
-        # 重新解析会重新生成出链；入链（别的笔记指向本笔记）保留，重解析后仍然有效
+
         conn.execute("DELETE FROM note_links WHERE src_doc_id=?", (doc_id,))
         conn.execute(
-            # NOT IN 子查询一旦含 NULL 就恒为 NULL，孤儿实体会永远清不掉；
-            # NOT EXISTS 不受 NULL 影响，且能利用 head/tail 索引。
+
+
             "DELETE FROM entities WHERE NOT EXISTS "
             "(SELECT 1 FROM relations r WHERE r.head_id=entities.id OR r.tail_id=entities.id)"
         )
@@ -585,21 +568,21 @@ def delete_document(doc_id: int):
         )
         conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
         conn.execute("DELETE FROM relations WHERE doc_id=?", (doc_id,))
-        # 只删「本笔记作为源」的链接；指向本笔记的链接记录保留但解除绑定，
-        # 这样重新上传同名笔记后能自动恢复反链接，不会留下悬空外键。
+
+
         conn.execute("DELETE FROM note_links WHERE src_doc_id=?", (doc_id,))
         conn.execute("UPDATE note_links SET dst_doc_id=NULL WHERE dst_doc_id=?", (doc_id,))
         conn.execute(
-            # NOT IN 子查询一旦含 NULL 就恒为 NULL，孤儿实体会永远清不掉；
-            # NOT EXISTS 不受 NULL 影响，且能利用 head/tail 索引。
+
+
             "DELETE FROM entities WHERE NOT EXISTS "
             "(SELECT 1 FROM relations r WHERE r.head_id=entities.id OR r.tail_id=entities.id)"
         )
         conn.execute("DELETE FROM documents WHERE id=?", (doc_id,))
         conn.commit()
     invalidate_search_cache()
-    # 同步删除原始文件（新目录 + 兼容旧平铺位置），否则删除文档/知识库后文件会永久残留。
-    # 文件夹来源的文件属于用户原位资料：只移除索引记录，绝不删除磁盘文件。
+
+
     if filename and not source_path:
         for path in (document_path_for(kb_id, doc_id, filename),
                      legacy_document_path(doc_id, filename)):
@@ -610,7 +593,7 @@ def delete_document(doc_id: int):
 
 
 def insert_chunks(doc_id: int, embed_tag: str, items):
-    """items: [(chunk_index, text, vector_np)]"""
+
     with write_lock:
         conn = get_conn()
         for idx, text, vec in items:
@@ -622,17 +605,17 @@ def insert_chunks(doc_id: int, embed_tag: str, items):
     invalidate_search_cache()
 
 
-# ---------------- 向量矩阵缓存 ----------------
-# all_vectors 要从 SQLite 读出全部分块 BLOB 再拼矩阵，2 万分块约 80ms 且随规模线性增长，
-# 而检索是最高频的读路径。进程内按 embed_tag 缓存矩阵（2 万 × 256 维 float32 ≈ 20MB），
-# chunks/documents 发生增删时由写路径主动失效，下次检索自动重建。
-_VECTOR_CACHE = {}   # embed_tag -> (ids, texts, docs, kb_arr, mat)
+
+
+
+
+_VECTOR_CACHE = {}
 _VECTOR_CACHE_LOCK = threading.RLock()
-_DOC_KB = None       # doc_id -> kb_id 映射（随 documents 增删失效）
+_DOC_KB = None
 
 
 def invalidate_search_cache():
-    """向量矩阵与文档归属映射已过期（chunks/documents 增删后调用）。"""
+
     global _DOC_KB
     with _VECTOR_CACHE_LOCK:
         _VECTOR_CACHE.clear()
@@ -649,13 +632,7 @@ def _doc_kb_map():
 
 
 def all_vectors(embed_tag: str, kb_id: int = None):
-    """返回 (ids, texts, docs, matrix)。仅加载与当前向量模型签名一致的块。
 
-    embed_tag 过滤下推到 SQL；指定 kb_id 时用缓存里的 numpy 归属数组做向量化过滤，
-    不再对每个分块跑 Python 循环（2 万分块时每次检索省上万次 dict.get）。
-    缓存的读-改-写与失效都在同一把锁内，避免写线程 clear 之后读线程把基于旧
-    rows 的矩阵写回、让失效被「复活」。
-    """
     import numpy as np
 
     with _VECTOR_CACHE_LOCK:
@@ -668,8 +645,8 @@ def all_vectors(embed_tag: str, kb_id: int = None):
             ).fetchall()
             if not rows:
                 return [], [], [], None
-            # 同一签名下混入异维度 / 损坏的 BLOB 时，旧逻辑会在广播赋值处抛
-            # ValueError 导致整个问答 500；这里跳过异常行而不是让检索全崩。
+
+
             valid, dim = [], 0
             for r in rows:
                 try:
@@ -717,10 +694,10 @@ def all_vectors(embed_tag: str, kb_id: int = None):
         )
 
 
-# ---------------- knowledge graph ----------------
+
 
 def bump_entity_mention(entity_id: int, etype: str = ""):
-    """已存在实体：提及数 +1，类型补全（不覆盖已有类型）。"""
+
     with write_lock:
         conn = get_conn()
         conn.execute(
@@ -749,7 +726,7 @@ def upsert_entity(name: str, etype: str) -> int:
 
 def insert_relation(head_id: int, tail_id: int, relation: str, chunk_id: int, doc_id: int,
                     inferred: int = 0, kind: str = ""):
-    """插入三元组。kind 未指定时按 inferred 推断为 extracted / inferred。"""
+
     kind = kind or ("inferred" if inferred else "extracted")
     with write_lock:
         conn = get_conn()
@@ -762,12 +739,7 @@ def insert_relation(head_id: int, tail_id: int, relation: str, chunk_id: int, do
 
 
 def resolve_entities_bulk(entries):
-    """批量实体归并（单事务）：别名匹配 → 名称匹配 → 新建 → 提及数累加。
 
-    entries: [(name, etype), ...]，允许重复；返回 {name.strip().lower(): entity_id}。
-    原先每条三元组要做 2 次 resolve_entity（各含 SELECT + 可能的 INSERT/commit），
-    千条边意味着数千次提交；这里合并成一次事务。
-    """
     if not entries:
         return {}
     counts, names, types = {}, {}, {}
@@ -801,8 +773,8 @@ def resolve_entities_bulk(entries):
                     resolved.setdefault(r["norm"], r["id"])
             for n in missing:
                 if n not in resolved:
-                    # 新建时先置 0，稍后统一按出现次数累加，保持与逐条
-                    # upsert_entity（新建记 1 次、已存在则 +1）相同的语义。
+
+
                     cur = conn.execute(
                         "INSERT INTO entities(name,norm,type,description,mention_count) "
                         "VALUES(?,?,?,'',0)",
@@ -826,11 +798,7 @@ def resolve_entities_bulk(entries):
 
 
 def ensure_entities_bulk(names, etype="") -> dict:
-    """批量确保实体存在（不累加 mention_count），返回 {norm: id}，单事务。
 
-    与 resolve_entities_bulk 的区别：后者用于图谱抽取，需要统计提及次数；
-    这里用于笔记双链重建，重复重建不应把 mention_count 刷高。
-    """
     norm_map = {}
     for n in names:
         s = (n or "").strip()
@@ -859,11 +827,7 @@ def ensure_entities_bulk(names, etype="") -> dict:
 
 
 def insert_relations_bulk(items, inferred=0):
-    """批量插入三元组（单事务）。
 
-    items: [(head_id, tail_id, relation, chunk_id, doc_id, kind)]；
-    inferred=1 用于图谱补全写出的推断边。
-    """
     if not items:
         return 0
     rows = [(h, t, r, c, d, inferred, k) for (h, t, r, c, d, k) in items]
@@ -879,7 +843,7 @@ def insert_relations_bulk(items, inferred=0):
 
 
 def find_entity_by_name(name: str):
-    """按名称精确查找实体（归一化匹配），返回 id 或 None。"""
+
     norm = (name or "").strip().lower()
     if not norm:
         return None
@@ -896,7 +860,7 @@ def relation_exists(head_id: int, tail_id: int, relation: str) -> bool:
 
 
 def processed_chunk_ids(doc_id: int) -> set:
-    """该文档中已抽取过三元组的 chunk id（图谱增量构建时跳过）。"""
+
     rows = get_conn().execute(
         "SELECT DISTINCT chunk_id FROM relations WHERE doc_id=? AND chunk_id IS NOT NULL",
         (doc_id,),
@@ -905,7 +869,7 @@ def processed_chunk_ids(doc_id: int) -> set:
 
 
 def delete_doc_chunks(doc_id: int):
-    """删除文档全部分块（更换向量模型重新入库时用）。"""
+
     with write_lock:
         conn = get_conn()
         conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
@@ -913,17 +877,13 @@ def delete_doc_chunks(doc_id: int):
     invalidate_search_cache()
 
 
-# ---------------- Obsidian 笔记与双链 ----------------
+
 
 _NOTE_EXT = (".md", ".markdown")
 
 
 def note_norm(name: str) -> str:
-    """笔记链接归一化：去 .md 后缀、去首尾空白、压缩连续空白、统一小写。
 
-    Obsidian 的 `[[笔记名]]` 不带扩展名，而文件名可能带 .md；两者必须归一到同一键，
-    否则「先传 A 后传 B」时 A 里指向 B 的链接永远解析不到。
-    """
     n = (name or "").strip().replace("\\", "/").split("/")[-1]
     for ext in _NOTE_EXT:
         if n.lower().endswith(ext):
@@ -933,7 +893,7 @@ def note_norm(name: str) -> str:
 
 
 def set_note_meta(doc_id: int, title: str, aliases=None, tags=None, frontmatter=None):
-    """写入笔记标题与元信息（别名/标签/frontmatter）。"""
+
     meta = {
         "aliases": [str(a).strip() for a in (aliases or []) if str(a).strip()],
         "tags": [str(t).strip().lstrip("#") for t in (tags or []) if str(t).strip()],
@@ -970,10 +930,7 @@ def get_note_meta(doc_id: int) -> dict:
 
 
 def replace_note_links(doc_id: int, links):
-    """以本次解析结果整体替换某笔记的出链（幂等，重解析不会累加）。
 
-    links: [{target, anchor, display, kind, context, line_no}]
-    """
     with write_lock:
         conn = get_conn()
         conn.execute("DELETE FROM note_links WHERE src_doc_id=?", (doc_id,))
@@ -1001,10 +958,7 @@ def replace_note_links(doc_id: int, links):
 
 
 def note_norm_map(kb_id: int = None) -> dict:
-    """笔记标题与别名 → 文档 id 的映射。
 
-    同名笔记冲突时保留先创建的（setdefault），避免后上传的笔记把既有反链接整体吸走。
-    """
     if kb_id is None:
         rows = get_conn().execute(
             "SELECT id,note_title,note_meta FROM documents WHERE note_title!='' ORDER BY id"
@@ -1030,10 +984,7 @@ def note_norm_map(kb_id: int = None) -> dict:
 
 
 def resolve_note_links(kb_id: int = None) -> int:
-    """把未解析的双链目标绑定到实际笔记文档，返回本次新解析成功的链接数。
 
-    上传顺序不确定（A 链接 B，但 A 先入库），因此每次入库后都要重跑一遍全量解析。
-    """
     norm_map = note_norm_map(kb_id)
     if not norm_map:
         return 0
@@ -1060,7 +1011,7 @@ def resolve_note_links(kb_id: int = None) -> int:
 
 
 def note_backlinks(doc_id: int, limit: int = 20):
-    """指向该笔记的链接（反链接），带链接所在段落作为引文上下文。"""
+
     rows = get_conn().execute(
         "SELECT l.id, l.src_doc_id, l.anchor, l.display, l.context, l.line_no, l.kind, "
         "       d.note_title AS src_title, d.filename AS src_filename "
@@ -1084,7 +1035,7 @@ def note_backlinks(doc_id: int, limit: int = 20):
 
 
 def note_outlinks(doc_id: int, limit: int = 50):
-    """该笔记指向其他笔记的链接（出链），同时标记是否已解析。"""
+
     rows = get_conn().execute(
         "SELECT l.id, l.dst_title, l.dst_doc_id, l.anchor, l.display, l.kind, l.line_no, "
         "       d.note_title AS dst_doc_title "
@@ -1096,11 +1047,7 @@ def note_outlinks(doc_id: int, limit: int = 50):
 
 
 def note_outlinks_bulk(doc_ids, limit: int = 50) -> dict:
-    """批量取回多篇笔记的出链，按 src_doc_id 分组。
 
-    link_notes 原先对每篇笔记各发一次 note_outlinks；双链重建是上传后最常
-    触发的全库操作，这里一次 IN 查询取代 N 次往返（并按变量上限分批）。
-    """
     out = {}
     for part in in_batches(list(doc_ids), 400):
         marks = ",".join("?" * len(part))
@@ -1119,11 +1066,7 @@ def note_outlinks_bulk(doc_ids, limit: int = 50) -> dict:
 
 
 def chunks_by_docs(doc_ids) -> dict:
-    """批量取回多篇笔记的分块文本，按 doc_id 分组。
 
-    引用溯源原先对每条链接执行 `text LIKE '%...%'`（前置通配不可索引，
-    每条都全表扫描 chunks）；改为一次取回后在内存中匹配。
-    """
     out = {}
     for part in in_batches(list(doc_ids), 400):
         marks = ",".join("?" * len(part))
@@ -1136,7 +1079,7 @@ def chunks_by_docs(doc_ids) -> dict:
 
 
 def notes_in_kb(kb_id: int = None):
-    """知识库内的笔记列表（按入链数降序，体现「被引用最多」的知识节点）。"""
+
     if kb_id is None:
         rows = get_conn().execute(
             "SELECT d.id AS doc_id, d.note_title, d.filename, d.note_meta, d.status, "
@@ -1172,7 +1115,7 @@ def notes_in_kb(kb_id: int = None):
 
 
 def unresolved_links(kb_id: int = None, limit: int = 50):
-    """指向「尚不存在笔记」的链接（Obsidian 里显示为未创建节点）。"""
+
     if kb_id is None:
         rows = get_conn().execute(
             "SELECT l.id,l.dst_title,d.note_title AS src_title,d.id AS src_doc_id "
@@ -1191,7 +1134,7 @@ def unresolved_links(kb_id: int = None, limit: int = 50):
 
 
 def note_link_stats(kb_id: int = None) -> dict:
-    """笔记与双链规模统计（前端图谱页展示「知识连接度」）。"""
+
     conn = get_conn()
     if kb_id is None:
         notes = conn.execute("SELECT COUNT(*) c FROM documents WHERE note_title!=''").fetchone()["c"]
@@ -1221,7 +1164,7 @@ def note_link_stats(kb_id: int = None) -> dict:
 
 
 def note_chunks(doc_id: int, limit: int = 3):
-    """笔记的前若干分块文本（反链接上下文与回答引用用）。"""
+
     rows = get_conn().execute(
         "SELECT id,chunk_index,text FROM chunks WHERE doc_id=? ORDER BY chunk_index LIMIT ?",
         (doc_id, limit),
@@ -1230,7 +1173,7 @@ def note_chunks(doc_id: int, limit: int = 3):
 
 
 def chunk_id_for_text(doc_id: int, needle: str):
-    """在文档分块里定位包含指定文本的块，用于把笔记链接边关联回原文（引用溯源）。"""
+
     if not needle:
         return None
     escaped = like_escape(needle)
@@ -1243,7 +1186,7 @@ def chunk_id_for_text(doc_id: int, needle: str):
 
 
 def clear_wikilink_relations(kb_id: int = None):
-    """清空双链边（重建链接前调用），并清理因此产生的孤儿笔记实体。"""
+
     with write_lock:
         conn = get_conn()
         if kb_id is None:
@@ -1255,18 +1198,18 @@ def clear_wikilink_relations(kb_id: int = None):
                 (kb_id,),
             )
         conn.execute(
-            # NOT IN 子查询一旦含 NULL 就恒为 NULL，孤儿实体会永远清不掉；
-            # NOT EXISTS 不受 NULL 影响，且能利用 head/tail 索引。
+
+
             "DELETE FROM entities WHERE NOT EXISTS "
             "(SELECT 1 FROM relations r WHERE r.head_id=entities.id OR r.tail_id=entities.id)"
         )
         conn.commit()
 
 
-# ---------------- 实体消解（别名） ----------------
+
 
 def resolve_entity_by_alias(name: str):
-    """通过别名表查找规范实体，命中返回 {id,name,type}。"""
+
     norm = (name or "").strip().lower()
     if not norm:
         return None
@@ -1292,7 +1235,7 @@ def add_entity_alias(entity_id: int, alias: str):
 
 
 def merge_entities(canonical_id: int, alias_ids: list):
-    """把 alias_ids 指向的实体合并进 canonical_id：关系迁移、提及数累加、别名登记、删除旧实体。"""
+
     if not alias_ids:
         return
     with write_lock:
@@ -1315,7 +1258,7 @@ def merge_entities(canonical_id: int, alias_ids: list):
                 "WHERE id=?",
                 (row["mention_count"], aid, aid, canonical_id),
             )
-            # 旧实体的别名记录迁到规范实体（冲突的忽略，由 CASCADE 清理）
+
             conn.execute(
                 "UPDATE OR IGNORE entity_aliases SET entity_id=? WHERE entity_id=?",
                 (canonical_id, aid),
@@ -1345,7 +1288,7 @@ def update_entity_description(entity_id: int, description: str):
 
 
 def set_entity_description_if_empty(entity_id: int, description: str):
-    """只在实体尚无描述时写入（笔记首段兜底描述，不覆盖 LLM 生成的摘要）。"""
+
     if not (description or "").strip():
         return
     with write_lock:
@@ -1358,7 +1301,7 @@ def set_entity_description_if_empty(entity_id: int, description: str):
 
 
 def set_entity_descriptions_if_empty(items) -> int:
-    """批量为描述为空的实体写兜底描述，单事务。items: [(entity_id, text)]。"""
+
     if not items:
         return 0
     rows = [((text or "").strip()[:500], eid) for eid, text in items]
@@ -1374,7 +1317,7 @@ def set_entity_descriptions_if_empty(items) -> int:
 
 
 def doc_entity_ids(doc_id: int, limit: int = 200) -> list:
-    """某文档图谱涉及的全部实体 id。"""
+
     rows = get_conn().execute(
         "SELECT DISTINCT id FROM entities WHERE id IN "
         "(SELECT head_id FROM relations WHERE doc_id=? "
@@ -1385,11 +1328,7 @@ def doc_entity_ids(doc_id: int, limit: int = 200) -> list:
 
 
 def entity_evidence(entity_id: int, limit: int = 5, kb_id: int = None) -> list:
-    """实体证据文本：关系关联的 chunk + 名称命中的 chunk（用于生成描述）。
 
-    kb_id 指定时证据只取自该知识库的文档，避免跨库文本串味污染实体描述；
-    名称匹配走 like_escape + ESCAPE，实体名含 %/_ 时不会退化成全表命中。
-    """
     conn = get_conn()
     row = conn.execute("SELECT name FROM entities WHERE id=?", (entity_id,)).fetchone()
     if not row:
@@ -1424,7 +1363,7 @@ def entity_evidence(entity_id: int, limit: int = 5, kb_id: int = None) -> list:
 
 
 def top_entity_ids(kb_id: int = None, limit: int = 5) -> list:
-    """图上最活跃的实体 id（按提及次数）。用于无明确问题时给图谱解读一个起点。"""
+
     if kb_id is None:
         rows = get_conn().execute(
             "SELECT id FROM entities WHERE id IN "
@@ -1464,8 +1403,7 @@ def graph_stats(kb_id: int = None):
 
 
 def graph_data(limit=300, query=None, kb_id: int = None):
-    """返回 ECharts graph 格式的节点和边，按度数取 top。query 时仅返回相关子图。
-    指定 kb_id 时仅返回该知识库的实体关系子图。"""
+
     conn = get_conn()
     sub = "(SELECT id FROM documents WHERE kb_id=?)"
     if query:
@@ -1473,8 +1411,8 @@ def graph_data(limit=300, query=None, kb_id: int = None):
         ent_ids = {e["id"] for e in ents}
         if kb_id is not None:
             ent_ids &= entity_ids_in_kb(kb_id)
-        # 一跳扩展：批量 IN 查询取代逐实体一次 SQL（最多 30 次往返），
-        # 并按 900 变量上限分批，稠密图也不会触发 too many SQL variables。
+
+
         neigh = set()
         for part in in_batches(list(ent_ids), 400):
             m2 = ",".join("?" * len(part))
@@ -1541,7 +1479,7 @@ def graph_data(limit=300, query=None, kb_id: int = None):
             tuple(ent_ids) * 2 + (kb_id,),
         ).fetchall()
 
-    # 类别
+
     cats = sorted({(r["type"] or "其他") for r in ents})
     cat_index = {c: i for i, c in enumerate(cats)}
 
@@ -1567,7 +1505,7 @@ def graph_data(limit=300, query=None, kb_id: int = None):
             "target": ent_map[l["tail_id"]]["name"],
             "value": l["relation"],
             "kind": l["kind"] or "extracted",
-            # 推断关系用紫色虚线区分
+
             **({"lineStyle": {"type": "dashed", "color": "#a78bfa"}} if l["inferred"] else {}),
         }
         for l in links
@@ -1581,7 +1519,7 @@ def graph_data(limit=300, query=None, kb_id: int = None):
 
 
 def entity_detail(entity_id: int, kb_id: int = None):
-    """实体详情。指定 kb_id 时关系只取该知识库内文档产生的，避免多库之间串数据。"""
+
     conn = get_conn()
     e = conn.execute("SELECT id,name,type,description,mention_count FROM entities WHERE id=?", (entity_id,)).fetchone()
     if not e:
@@ -1604,13 +1542,13 @@ def entity_detail(entity_id: int, kb_id: int = None):
 
 
 def search_entities(query: str, limit=30):
-    """按名称/别名匹配实体（双向子串：实体名包含关键词，或关键词包含实体名）。"""
+
     conn = get_conn()
     q = query.strip()
     if not q:
         return []
-    # 用 instr 而非双向 LIKE：后者会把实体名里的 % / _ 当通配符（模式由列拼接，
-    # 无法用 ESCAPE 统一转义），且语义本就是「子串包含」。
+
+
     needle = q.lower()
     rows = conn.execute(
         "SELECT DISTINCT e.id, e.name, e.type, e.mention_count FROM entities e "
@@ -1623,7 +1561,7 @@ def search_entities(query: str, limit=30):
     return [dict(r) for r in rows]
 
 
-# ---------------- chats ----------------
+
 
 def create_chat(title="新对话", kb_id: int = None) -> int:
     with write_lock:
@@ -1653,7 +1591,7 @@ def list_chats():
 def delete_chat(chat_id: int):
     with write_lock:
         conn = get_conn()
-        # 反馈是全局学习的：会话删除后其赞/踩不应继续影响后续检索
+
         conn.execute("DELETE FROM feedback WHERE chat_id=?", (chat_id,))
         conn.execute("DELETE FROM messages WHERE chat_id=?", (chat_id,))
         conn.execute("DELETE FROM chats WHERE id=?", (chat_id,))
@@ -1675,7 +1613,7 @@ def add_message(chat_id: int, role: str, content: str, refs=None, stats=None) ->
 
 
 def _parse_message_row(d: dict) -> dict:
-    """refs / stats JSON 字段反序列化（脏数据时回退默认值）。"""
+
     try:
         d["refs"] = json.loads(d.get("refs") or "[]")
     except Exception:
@@ -1705,7 +1643,7 @@ def get_message(message_id: int):
 
 
 def prev_user_query(chat_id: int, message_id: int) -> str:
-    """某条助手消息之前最近的一条用户问题（反馈归属用）。"""
+
     row = get_conn().execute(
         "SELECT content FROM messages WHERE chat_id=? AND role='user' AND id<? "
         "ORDER BY id DESC LIMIT 1",
@@ -1714,7 +1652,7 @@ def prev_user_query(chat_id: int, message_id: int) -> str:
     return row["content"] if row else ""
 
 
-# ---------------- 反馈学习 ----------------
+
 
 def add_feedback(chat_id: int, message_id: int, chunk_id: int, query: str, vote: int):
     with write_lock:
@@ -1728,10 +1666,7 @@ def add_feedback(chat_id: int, message_id: int, chunk_id: int, query: str, vote:
 
 
 def add_feedback_bulk(items) -> int:
-    """批量记录反馈（单事务），取代每个引用一次 INSERT + commit。
 
-    items: [(chat_id, message_id, chunk_id, query, vote)]
-    """
     if not items:
         return 0
     rows = [
@@ -1750,7 +1685,7 @@ def add_feedback_bulk(items) -> int:
 
 
 def chunk_vote_scores() -> dict:
-    """每个 chunk 的累计净投票（赞-踩），检索时用于加权。"""
+
     rows = get_conn().execute(
         "SELECT chunk_id, SUM(vote) s FROM feedback WHERE chunk_id IS NOT NULL GROUP BY chunk_id"
     ).fetchall()

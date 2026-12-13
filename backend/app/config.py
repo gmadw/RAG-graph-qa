@@ -1,22 +1,22 @@
-"""模型配置：免费优先的提供商预设 + 用户设置存取。"""
+
 import os
 import threading
 from . import db
 
-# 各预设默认模型（均为免费档或可免费使用）
+
 PRESETS = {
     "siliconflow_free": {
         "label": "硅基流动（免费额度，推荐）",
         "base_url": "https://api.siliconflow.cn/v1",
-        # 默认用非推理模型：回答生成与图谱抽取（JSON）都不需要思考链，
-        # 推理模型会先产出一大段 reasoning，首字延迟高且更费 token。
+
+
         "llm_model": "THUDM/GLM-4-9B-0414",
         "llm_models": [
-            "THUDM/GLM-4-9B-0414",                 # 非推理，最快最省，默认
-            "Qwen/Qwen3-30B-A3B-Instruct-2507",  # 非推理模型，复杂问题更强
-            "Qwen/Qwen3-8B",                       # 推理模型，中文能力好
+            "THUDM/GLM-4-9B-0414",
+            "Qwen/Qwen3-30B-A3B-Instruct-2507",
+            "Qwen/Qwen3-8B",
         ],
-        # 快速填入按钮的显示标注（模型 id → 名称后缀），不影响实际请求的模型 id
+
         "llm_model_notes": {
             "Qwen/Qwen3-30B-A3B-Instruct-2507": "(I: 0.7/M, O: 2.8/M)",
         },
@@ -38,14 +38,14 @@ PRESETS = {
         "embed_models": ["bge-m3", "nomic-embed-text", "bge-m3:567m", "quentinz/bge-large-zh-v1.5"],
         "rerank_model": "",
         "rerank_models": [],
-        # 本地 OCR：专用文档解析模型优于通用视觉模型（后者会把版面「描述」成一句话）
+
         "ocr_model": "glm-ocr",
         "ocr_models": [
-            "glm-ocr",                        # 智谱 0.9B，2.7GB，官方库，per-page 精度最好，推荐
-            "glm-ocr:q8_0",                   # 同上 8bit 量化，1.8GB，省显存
-            "richardyoung/unlimited-ocr",     # 百度 3.3B 社区 GGUF，2.8GB，长文档/带坐标
-            "qwen2.5vl:7b",                   # 通用视觉，版面复杂时兜底，非专用 OCR
-            "minicpm-v",                      # 轻量通用视觉，低配机器兜底
+            "glm-ocr",
+            "glm-ocr:q8_0",
+            "richardyoung/unlimited-ocr",
+            "qwen2.5vl:7b",
+            "minicpm-v",
         ],
         "note": (
             "需先安装 Ollama 并拉取模型：ollama pull qwen3:8b && ollama pull bge-m3 && ollama pull glm-ocr"
@@ -115,7 +115,7 @@ PRESETS = {
         "embed_models": ["mock-embed"],
         "rerank_model": "mock-rerank",
         "rerank_models": ["mock-rerank"],
-        # OCR 字段必须存在（哪怕为空）：缺少时前端切换预设会残留上一家的模型名
+
         "ocr_model": "",
         "ocr_models": [],
         "note": "本地规则式伪模型，仅用于跑通流程；真实效果请配置其他提供商",
@@ -123,11 +123,11 @@ PRESETS = {
     },
 }
 
-# 已下线的提供商 → 迁移目标预设。
-# 只填一处硅基流动 Key 即可覆盖 LLM/Embedding/Rerank/OCR，无需第二家服务商。
+
+
 RETIRED_PROVIDERS = {"zhipu_free": "siliconflow_free"}
 
-# 各配置节对应的「模型名」字段（迁移时按此取目标预设的默认模型）
+
 _SECTION_MODEL_FIELD = {
     "llm": "llm_model",
     "embedding": "embed_model",
@@ -137,12 +137,7 @@ _SECTION_MODEL_FIELD = {
 
 
 def _migrate_retired(cfg: dict) -> dict:
-    """把已下线提供商的存量配置迁到目标预设。
 
-    老用户库里可能还存着 provider="zhipu_free"，而该预设已从 PRESETS 移除。
-    若不迁移，设置页该节的提供商下拉会选不中（显示空白），保存后模型名与
-    base_url 会错配，调用直接失败。
-    """
     for section, field in _SECTION_MODEL_FIELD.items():
         c = cfg.get(section)
         if not isinstance(c, dict):
@@ -154,7 +149,7 @@ def _migrate_retired(cfg: dict) -> dict:
         c["provider"] = target
         c["base_url"] = preset["base_url"]
         c["model"] = preset[field]
-        c["api_key"] = ""   # 原 Key 属于已下线服务商，不能用于新服务商
+        c["api_key"] = ""
     return cfg
 
 
@@ -163,7 +158,7 @@ _MASK_MARK = "••"
 
 
 def _get_vault(cfg: dict) -> dict:
-    """密钥分仓：{section: {provider: 真实 key}}。只存在本地 settings，不下发前端。"""
+
     v = cfg.get("provider_keys")
     if not isinstance(v, dict):
         return {}
@@ -171,13 +166,7 @@ def _get_vault(cfg: dict) -> dict:
 
 
 def _infer_missing_provider(cfg: dict) -> dict:
-    """provider 丢失时按 Base URL 反推预设。
 
-    provider 是设置页里唯一来自「动态填充下拉框」的字段：下拉选项尚未加载完、
-    或历史版本写入了空串时，它会以 "" 落库，设置页随后只能显示「自定义」。
-    Base URL 是用户实际填写并保存的值，按它精确匹配预设即可恢复上次的选择。
-    只处理空值：用户主动选的自定义（"custom"）不会被改动。
-    """
     by_url = {}
     for key, preset in PRESETS.items():
         base = (preset.get("base_url") or "").rstrip("/")
@@ -195,11 +184,7 @@ def _infer_missing_provider(cfg: dict) -> dict:
 
 
 def _restore_provider_keys(cfg: dict, vault: dict) -> dict:
-    """当前节的 Key 为空时，按「当前提供商」从分仓取回。
 
-    用户从硅基流动切到本地模型再切回来，DB 里的 api_key 已被清掉，
-    但分仓仍按 provider 记着，这里补回去，无需重复输入。
-    """
     for section in _KEY_SECTIONS:
         c = cfg.get(section)
         if not isinstance(c, dict) or c.get("api_key"):
@@ -211,11 +196,7 @@ def _restore_provider_keys(cfg: dict, vault: dict) -> dict:
 
 
 def _reuse_provider_keys(cfg: dict) -> dict:
-    """同一提供商只需填一次 Key：某节 Key 为空时，复用其他同提供商节的 Key。
 
-    典型场景：LLM / Embedding / Rerank / OCR 全用硅基流动，用户只填了一处，
-    其余留空即可正常工作，不必把同一把 Key 粘四遍。显式填写的 Key 不会被覆盖。
-    """
     for section in _KEY_SECTIONS:
         c = cfg.get(section)
         if not isinstance(c, dict) or c.get("api_key"):
@@ -232,8 +213,7 @@ def _reuse_provider_keys(cfg: dict) -> dict:
 
 
 def default_settings() -> dict:
-    """默认设置。当环境变量 RAG_MOCK=1（start.sh --mock）时，三项模型默认指向本地
-    Mock 服务，免去在「模型设置」页手动填写三遍 Base URL。已保存过设置的用户不受影响。"""
+
     ds = {
         "llm": {
             "provider": "siliconflow_free",
@@ -241,19 +221,19 @@ def default_settings() -> dict:
             "api_key": "",
             "model": PRESETS["siliconflow_free"]["llm_model"],
             "temperature": 0.3,
-            # 0 + max_tokens_auto：按 API 原生上下文窗口推导单次生成长度
-            # （1M 窗口的模型不再被写死的 4096 卡住）；手动填正数则按填的值，
-            # 填 0 且关掉自动 = 不传该字段，交给服务端决定。
+
+
+
             "max_tokens": 0,
             "max_tokens_auto": True,
-            "max_continuations": 4,  # 被 max_tokens 截断时自动续写的轮数，解除总长度上限
-            # 模型能力：由「探测模型」从 /models 读取（或按模型名推测），用于
-            # 按原生上下文窗口调整生成长度与检索规模。0 = 未知，保持历史行为。
+            "max_continuations": 4,
+
+
             "context_length": 0,
             "max_output_tokens": 0,
-            # 思考深度：""=不干预（默认） / off / minimal / low / medium / high
+
             "reasoning_level": "",
-            # 思考参数口径：auto=按服务商与模型自动识别 / none=不发送
+
             "reasoning_protocol": "auto",
         },
         "embedding": {
@@ -263,7 +243,7 @@ def default_settings() -> dict:
             "model": PRESETS["siliconflow_free"]["embed_model"],
         },
         "rerank": {
-            # 默认开启重排序；已保存过 enabled=false 的配置会在合并时保留用户选择
+
             "enabled": True,
             "provider": "siliconflow_free",
             "base_url": PRESETS["siliconflow_free"]["base_url"],
@@ -271,41 +251,41 @@ def default_settings() -> dict:
             "model": PRESETS["siliconflow_free"]["rerank_model"],
         },
         "ocr": {
-            "enabled": False,              # 扫描件 PDF / 图片的文字识别（多模态模型）
+            "enabled": False,
             "provider": "siliconflow_free",
             "base_url": PRESETS["siliconflow_free"]["base_url"],
             "api_key": "",
             "model": PRESETS["siliconflow_free"]["ocr_model"],
-            "dpi": 150,                    # 页面渲染分辨率，越高越准也越慢
-            "max_pages": 50,               # 单份 PDF 最多 OCR 页数，防止超长文档耗时过久
-            "min_chars": 50,               # 单页文字少于该值即视为扫描页，需要 OCR
+            "dpi": 150,
+            "max_pages": 50,
+            "min_chars": 50,
         },
         "graph": {
             "build_on_upload": True,
-            "max_chunks_per_run": 500,     # 单次图谱构建最多处理的分块数
-            "extract_concurrency": 4,     # chunk 级 LLM 抽取并发上限（本地模型不宜过高）
-            "completion": False,           # 图谱补全：LLM 推理隐含关系（离线确认 + 在线补充）
+            "max_chunks_per_run": 500,
+            "extract_concurrency": 4,
+            "completion": False,
         },
         "ontology": {
-            "enabled": False,              # 启用自定义本体（约束抽取的实体/关系类型）
-            "entity_types": "",            # 换行或逗号分隔，如：人物\n公司\n技术
-            "relation_types": "",          # 换行或逗号分隔，如：任职于\n投资\n竞争
-            "filter_search": False,        # 图谱检索时仅匹配上述类型
+            "enabled": False,
+            "entity_types": "",
+            "relation_types": "",
+            "filter_search": False,
         },
         "retrieval": {
-            "mode": "hybrid",     # vector / graph / hybrid
+            "mode": "hybrid",
             "top_k": 6,
             "graph_hops": 2,
-            # 按模型原生上下文窗口自动扩容引用条数：1M 窗口的模型能把 Top K 提到
-            # 30 条而不浪费窗口，8K 的老模型保持原样（不会因为扩容反而塞爆）
+
+
             "use_native_context": True,
         },
-        "provider_keys": {},    # 按「配置节 → 提供商」归档的真实 Key；不下发前端
+        "provider_keys": {},
     }
     if os.environ.get("RAG_MOCK") == "1":
         mk = PRESETS["mock"]
-        # 跟随 MOCK_PORT：start.bat / start.sh 允许改 Mock 端口，若仍写死 9999
-        # 会出现「Mock 起在 9998、主服务却连 9999」的错配。
+
+
         port = (os.environ.get("MOCK_PORT") or "").strip()
         base = f"http://127.0.0.1:{port}/v1" if port.isdigit() else mk["base_url"]
         ds["llm"] = {"provider": "mock", "base_url": base, "api_key": "mock",
@@ -320,13 +300,13 @@ def default_settings() -> dict:
     return ds
 
 def _apply_env(cfg):
-    """环境变量兜底：云端 Key + 各本地服务商的 Base URL。"""
+
     env_map = {
         "siliconflow_free": os.environ.get("SILICONFLOW_API_KEY", ""),
         "deepseek": os.environ.get("DEEPSEEK_API_KEY", ""),
         "custom": os.environ.get("CUSTOM_API_KEY", ""),
     }
-    # 本地服务跑在别的机器或改过端口时，用环境变量覆盖预设 URL
+
     base_env = {
         "ollama_local": "OLLAMA_BASE_URL",
         "llama_cpp": "LLAMA_CPP_BASE_URL",
@@ -349,7 +329,7 @@ def _merge_defaults(saved: dict) -> dict:
     out = {}
     for k, v in default_settings().items():
         if k == "provider_keys":
-            out[k] = _get_vault(saved)  # 密钥分仓只认本地存储，不参与通用合并
+            out[k] = _get_vault(saved)
         elif isinstance(v, dict):
             out[k] = {**v, **(saved.get(k) or {})}
         else:
@@ -357,14 +337,14 @@ def _merge_defaults(saved: dict) -> dict:
     return out
 
 
-# 一次问答会调用 get_settings() 7~10 次（retrieve / vector_search / 每次 provider
-# 调用…）。未缓存时每次都要读 SQLite + 反序列化整份配置 + 重建默认字典 + 跑
-# 迁移/Key 分仓/环境变量/同提供商复用，属于可完全消除的重复工作。
+
+
+
 _settings_cache = None
 _settings_cache_env = None
 _settings_cache_lock = threading.RLock()
 
-# 环境变量也能覆盖配置；快照变化时自动重建缓存，避免改了环境变量却仍读旧值。
+
 _ENV_KEYS = (
     "SILICONFLOW_API_KEY", "DEEPSEEK_API_KEY", "CUSTOM_API_KEY",
     "OLLAMA_BASE_URL", "LLAMA_CPP_BASE_URL", "LM_STUDIO_BASE_URL",
@@ -372,11 +352,7 @@ _ENV_KEYS = (
 
 
 def _clone_settings(cfg: dict) -> dict:
-    """配置只有两层（顶层节 + 各节字段，provider_keys 多一层）。
 
-    手写浅层拷贝比 copy.deepcopy 快一个数量级——实测用 deepcopy 返回副本时，
-    缓存反而比「每次读库重建」更慢，是缓存能否真正提速的关键。
-    """
     out = {}
     for k, v in cfg.items():
         if k == "provider_keys" and isinstance(v, dict):
@@ -389,7 +365,7 @@ def _clone_settings(cfg: dict) -> dict:
 
 
 def invalidate_settings_cache():
-    """配置写入后主动失效；由 db.set_setting 的钩子调用。"""
+
     global _settings_cache, _settings_cache_env
     with _settings_cache_lock:
         _settings_cache = None
@@ -400,7 +376,7 @@ db.register_settings_invalidator(invalidate_settings_cache)
 
 
 def get_settings() -> dict:
-    """返回进程内缓存的配置副本。副本是必要的：_reuse_provider_keys 等会就地改字典。"""
+
     global _settings_cache, _settings_cache_env
     env = tuple(os.environ.get(k) for k in _ENV_KEYS)
     with _settings_cache_lock:
@@ -418,13 +394,13 @@ def get_settings() -> dict:
 
 def save_settings(new_cfg: dict) -> dict:
     current = get_settings()
-    # 合并基底用数据库里的原值，而不是默认值：只提交部分配置节时，
-    # 未提交的节必须保持原样，否则会被悄悄重置成默认（如 OCR 配置被 LLM 设置冲掉）。
+
+
     stored = db.get_setting("settings", {}) or {}
     vault = _get_vault(stored)
-    # 空 provider 只是「下拉框还没填充」的表象，不是用户的选择：若当成显式值
-    # 合并会永久覆盖已保存的预设（重启后「提供商预设」变回自定义）。直接丢弃，
-    # 让已保存的 provider 生效；库里本来就是空值的历史配置由下方反推兜底。
+
+
+
     new_cfg = dict(new_cfg)
     for section in _KEY_SECTIONS:
         sec = new_cfg.get(section)
@@ -433,17 +409,17 @@ def save_settings(new_cfg: dict) -> dict:
     merged = {}
     for k, v in default_settings().items():
         if k == "provider_keys":
-            continue  # 分仓由 vault 单独维护，不接受前端提交覆盖
+            continue
         if isinstance(v, dict):
             merged[k] = {**v, **(stored.get(k) or {}), **(new_cfg.get(k) or {})}
         else:
             merged[k] = new_cfg.get(k, stored.get(k, v))
-    # 已下线提供商（如历史上的智谱）在保存时同样迁移，避免脏配置被写回
+
     merged = _infer_missing_provider(merged)
     merged = _migrate_retired(merged)
 
-    # Key 解析必须在 _reuse_provider_keys 之前：那时各节可能还带着打码串，
-    # 复用会把 "••" 当成真 Key 扩散到同提供商的其它配置节。
+
+
     for section in _KEY_SECTIONS:
         old_sec = current.get(section) or {}
         new_sec = merged.get(section) or {}
@@ -451,7 +427,7 @@ def save_settings(new_cfg: dict) -> dict:
         new_provider = new_sec.get("provider") or ""
         submitted = str(new_sec.get("api_key") or "")
 
-        # 存量配置先归档：升级前已保存的 Key 立即纳入分仓，不必重填一次。
+
         stored_sec = stored.get(section) or {}
         stored_key = stored_sec.get("api_key") or ""
         stored_provider = stored_sec.get("provider") or old_provider
@@ -459,19 +435,19 @@ def save_settings(new_cfg: dict) -> dict:
             vault.setdefault(section, {})[stored_provider] = stored_key
 
         if submitted and _MASK_MARK not in submitted:
-            # 用户显式填写的真实 Key：按当前提供商归档
+
             if new_provider:
                 vault.setdefault(section, {})[new_provider] = submitted
             continue
 
         if _MASK_MARK in submitted:
-            # 打码值：同一家沿用旧值；换了提供商则从分仓取回该家的 Key
+
             new_sec["api_key"] = ((old_sec.get("api_key") or "")
                                   if new_provider == old_provider
                                   else (vault.get(section) or {}).get(new_provider, ""))
             continue
 
-        # 显式留空：同一家清空 = 主动删除；切换提供商时留空 = 不想重输，自动恢复
+
         if new_provider == old_provider:
             new_sec["api_key"] = ""
             if new_provider:
@@ -486,7 +462,7 @@ def save_settings(new_cfg: dict) -> dict:
 
 
 def mask_settings(cfg: dict) -> dict:
-    """API key 打码后返回给前端；密钥分仓只下发「哪些提供商已存过 Key」，不下发密钥。"""
+
     vault = _get_vault(cfg)
     out = {}
     for k, v in cfg.items():

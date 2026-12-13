@@ -1,4 +1,4 @@
-"""笔记双链入库测试：跨笔记解析、反链接、幂等建边与删除解绑。"""
+
 from app import db, notes
 from helpers import add_doc, add_note
 
@@ -38,21 +38,21 @@ def test_sync_note_stores_meta_and_links(kb_id):
 def test_link_notes_creates_wikilink_edges(kb_id):
     a, b = _seed(kb_id)
     edges = notes.link_notes(kb_id)
-    # A→Raft 与 B→分布式共识 都可解析；A→Paxos 目标不存在，不建边
+
     assert edges == 2
     conn = db.get_conn()
     rows = conn.execute("SELECT relation,kind,chunk_id FROM relations ORDER BY id").fetchall()
     assert {r["kind"] for r in rows} == {"wikilink"}
     assert {r["relation"] for r in rows} == {"链接到"}
-    # 边能回溯到原文分块，回答时可用于引用溯源
+
     assert all(r["chunk_id"] for r in rows)
 
 
 def test_link_notes_resolves_out_of_order_upload(kb_id):
-    """先传 A（链接 B）后传 B：第二次 link_notes 必须把 A→B 接上。"""
+
     a = add_note(kb_id, "分布式共识.md", NOTE_A)
     first = notes.link_notes(kb_id)
-    assert first == 0  # 此时 Raft 还不存在
+    assert first == 0
     b = add_note(kb_id, "Raft.md", NOTE_B)
     notes.link_notes(kb_id)
     backlinks = db.note_backlinks(a)
@@ -82,7 +82,7 @@ def test_delete_document_unbinds_backlinks(kb_id):
     a, b = _seed(kb_id)
     notes.link_notes(kb_id)
     db.delete_document(b)
-    # 指向被删笔记的链接记录保留但解除绑定，重新上传同名笔记可自动恢复
+
     assert db.note_backlinks(a) == []
     assert db.note_link_stats(kb_id)["unresolved"] >= 1
 
@@ -93,7 +93,7 @@ def test_note_link_stats_counts_unresolved(kb_id):
     stats = db.note_link_stats(kb_id)
     assert stats["notes"] == 1
     assert stats["links"] == 2
-    assert stats["unresolved"] == 2  # Raft 与 Paxos 都还不存在
+    assert stats["unresolved"] == 2
 
 
 def test_link_notes_skips_self_link(kb_id):
@@ -120,7 +120,7 @@ def test_note_entity_gets_excerpt_description(kb_id):
     assert "共识算法让多个节点达成一致" in row["description"]
 
 def test_title_uses_original_filename_not_disk_path(kb_id):
-    """回归：磁盘文件名带 `{doc_id}_` 前缀，标题必须取用户上传时的原始文件名。"""
+
     text = "# 领导者选举\n候选者通过投票成为领导者。"
     did = add_doc(kb_id, "领导者选举.md", text)
     notes.sync_note(did, "/data/uploads/7_领导者选举.md", text, source_name="领导者选举.md")

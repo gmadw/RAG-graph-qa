@@ -37,7 +37,7 @@
 | 7 | **存储可插拔** | 向量：LanceDB/Qdrant/Chroma/PGVector/Weaviate；图：Kuzu/Neo4j/FalkorDB/NetworkX | 硬绑 SQLite + numpy + NetworkX | ❌ 但也是**部署优势** |
 | 8 | **多租户/权限** | User / tenant / dataset 权限模型 | 仅知识库逻辑隔离，无用户与鉴权 | ❌ 生产化差距 |
 | 9 | **记忆生命周期** | `memify`（记忆富化）、遗忘/过期 | 反馈加权；无摘要层、无衰减、无遗忘 | ❌ |
-| 10 | **接口形态** | Python SDK / CLI / REST / MCP server | REST + Web UI | 🟡 缺 SDK 与 MCP |
+| 10 | **接口形态** | Python SDK / CLI / REST / MCP server | REST + Web UI + MCP server（38 个工具） | 🟡 缺 SDK；MCP 已覆盖解析、检索、问答、图谱、实体、笔记与会话 |
 | 11 | **多模态** | 文本 + 图片 + 音频转录 | 文本 + 扫描件 OCR | 🟡 缺音频 |
 | 12 | **可观测/评测** | 日志、trace、评测示例 | 文档 stage/用量统计，无检索评测 | ❌ |
 | 13 | **部署成本** | 默认可全本地，但常规要拉起 LanceDB + Kuzu + 关系库 | 一个 Python 进程 + 一个 `.db` 文件 | ⚡ 本项目明显更轻 |
@@ -127,7 +127,7 @@
 ### P2 ——「上生产」才需要
 
 - 用户体系与 dataset ACL（单机可用 token + 知识库授权表）
-- MCP server：把 `add/search/notes` 暴露成工具，供 Agent 直接调用
+- MCP server（已完成，见 `backend/mcp_server.py`）：覆盖文档解析入库、RAG 检索问答、知识图谱、实体关系、笔记双链、知识库与会话管理；模型端点与 API Key 写入因安全边界暂不开放
 - 记忆衰减与遗忘（按访问频次/时间给 chunk 打权重，定期降权归档）
 - Query-aware 子图：用 Personalized PageRank 替代当前度数排序，进一步提纯长尾实体
 

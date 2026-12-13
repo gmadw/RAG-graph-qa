@@ -1,9 +1,4 @@
-"""问答会话可恢复性契约：chat_id 尽早下发 + 消息时间字段。
 
-前端切换页面 / 刷新后，靠响应头 X-Chat-Id 与首个 SSE chat 事件定位会话，
-再用 /api/chats/{id}/messages 的 created_at 展示时间。任一契约变动，
-问答记录都会「看不见」，因此在这里固定下来。
-"""
 import json
 
 from fastapi.testclient import TestClient
@@ -12,7 +7,7 @@ from app.main import app
 
 
 def _sse_events(text):
-    """把 SSE 响应体拆成 [(event, data_dict)]。"""
+
     out = []
     for part in text.strip().split("\n\n"):
         ev, data = None, {}
@@ -53,7 +48,7 @@ def test_chat_stream_exposes_chat_id_immediately(kb_id):
 
 
 def test_existing_chat_reuses_id_and_keeps_timestamps(kb_id):
-    """已有会话沿用 id，且历史消息按时间可恢复（前端 restoreLastChat 的路径）。"""
+
     from app import db
 
     cid = db.create_chat("既有会话", kb_id=kb_id)

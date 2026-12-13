@@ -1,4 +1,4 @@
-"""回归：图谱批量事务/并发、批量上传合并、N+1 与 IN 上限、LIKE 转义与证据隔离。"""
+
 import asyncio
 
 import pytest
@@ -7,7 +7,7 @@ from app import db, graph, notes
 from helpers import add_doc, add_note
 
 
-# ---------- 批量实体与关系 ----------
+
 
 def test_resolve_entities_bulk_matches_upsert_semantics():
     entries = [("张三", "人物"), ("李四", "人物"), ("张三", "人物"), ("ACME", "公司")]
@@ -62,7 +62,7 @@ def test_build_graph_uses_bulk_and_respects_chunk_limit(kb_id, monkeypatch):
     assert len(ents) == 2 and all(e["mention_count"] == 2 for e in ents)
 
 
-# ---------- 批量上传只重建一次全库双链 ----------
+
 
 def test_batch_pipeline_finalizes_notes_once(kb_id, monkeypatch):
     import app.main as main
@@ -81,7 +81,7 @@ def test_batch_pipeline_finalizes_notes_once(kb_id, monkeypatch):
     assert calls == [kb_id], "两个文件只应触发一次全库双链重建"
 
 
-# ---------- N+1 / SQLite 变量上限 ----------
+
 
 def test_in_batches_covers_all_values():
     parts = list(db.in_batches(range(2000), 900))
@@ -95,7 +95,7 @@ def test_graph_data_caps_entities_below_sqlite_var_limit(kb_id):
         (ids[f"实体{i}"], ids[f"实体{i + 1}"], "关联", None, None, "extracted")
         for i in range(1199)
     ])
-    data = db.graph_data(limit=1200)  # 未截断时 2N 绑定变量会超 999
+    data = db.graph_data(limit=1200)
     assert data["nodes"] and len(data["nodes"]) <= db.MAX_GRAPH_ENTITIES
 
 
@@ -110,7 +110,7 @@ def test_bulk_note_helpers_group_by_doc(kb_id):
     assert any("[[B]]" in text for _cid, text in chunks[d1])
 
 
-# ---------- LIKE 转义与证据隔离 ----------
+
 
 def test_like_escape_neutralizes_wildcards():
     assert db.like_escape("100%_纯") == "100\\%\\_纯"
@@ -135,7 +135,7 @@ def test_entity_evidence_escapes_name_and_respects_kb(kb_id):
     assert db.entity_evidence(ids["%"], limit=5) == [], "未转义的 % 会命中全部分块"
 
 
-# ---------- 反馈批量写 ----------
+
 
 def test_add_feedback_bulk_single_transaction():
     n = db.add_feedback_bulk([(1, 2, 3, "q", 1), (1, 2, 4, "q", -1)])

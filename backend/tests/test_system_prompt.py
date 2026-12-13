@@ -1,8 +1,4 @@
-"""回归：系统提示词必须引导「理解 + 推理」，而不是逐字摘抄或直接拒答。
 
-旧提示词「必须严格依据参考资料」+「不足就回答暂无相关信息」会让模型把
-资料当成答案库做字面匹配，遇到归纳、解释、隐含结论类问题就直接放弃。
-"""
 import asyncio
 
 from app import rag
@@ -49,7 +45,7 @@ def test_system_prompt_unlocks_reasoning_instead_of_verbatim_copy():
     assert "不编造" in rag.SYSTEM_PROMPT
     assert "片段" in rag.SYSTEM_PROMPT, "要提醒模型资料可能不是全文"
     assert "不要用一句「暂无相关信息」搪塞" in rag.SYSTEM_PROMPT
-    # 联网模式口径必须一致，否则换模式又退回照本宣科
+
     assert "答案往往不在任何一条原句里" in rag.WEB_SYSTEM_PROMPT
     assert "必须严格依据" not in rag.WEB_SYSTEM_PROMPT
 

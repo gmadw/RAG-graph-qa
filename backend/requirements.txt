@@ -9,3 +9,5 @@ pymupdf>=1.24
 pillow>=10.0
 networkx>=3.2
 numpy>=1.26
+# MCP 服务端（stdio / Streamable HTTP）；当前实现基于 FastMCP v1 API
+mcp>=1.30,<2.0

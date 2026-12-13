@@ -288,6 +288,64 @@ ollama pull richardyoung/unlimited-ocr
 >
 > 隐私提示：搜索词会发送给所用搜索引擎（360 / Bing）。对隐私敏感的内容请关闭该开关。
 
+## 🔌 MCP 服务
+
+项目可作为 MCP Server 被 Agent / IDE 调用，工具直接复用现有解析、检索、问答与图谱逻辑，与 Web UI 共享同一份知识库和模型设置。
+
+**启动方式**
+
+```bash
+# Windows：默认 stdio，供本地 MCP 客户端挂载
+start_mcp.bat
+
+# Streamable HTTP（默认仅本机 8731 端口）
+start_mcp.bat --transport streamable-http --port 8731
+
+# macOS / Linux
+./start_mcp.sh --transport streamable-http
+```
+
+也可以直接运行：`python backend/mcp_server.py`。启动脚本会检查 `FastMCP` v1 API；缺失或误装 MCP 2.x 时，会自动安装兼容的 `mcp>=1.30,<2.0`。
+
+**客户端配置示例**（写入客户端的 MCP 配置，如 WorkBuddy 的 `~/.workbuddy/mcp.json`）：
+
+```json
+{
+  "mcpServers": {
+    "rag-graph-qa": {
+      "command": "D:/AI/RAG-graph-qa/.venv/Scripts/python.exe",
+      "args": ["D:/AI/RAG-graph-qa/backend/mcp_server.py"]
+    }
+  }
+}
+```
+
+HTTP 模式接入地址为 `http://127.0.0.1:8731/mcp`。
+
+**文档解析主链路**
+
+1. `list_directories` / `list_supported_files`：定位本机待解析文档。
+2. `ingest_document` / `ingest_documents`：解析 PDF、DOCX、Markdown、TXT 或图片，完成分块、向量化与图谱构建。
+3. `ingest_text`：把 Agent 提供的文本保存为 Markdown 并走相同解析管线。
+4. `get_document_status`：查询解析、向量化和图谱构建状态。
+5. `search_knowledge` / `ask_knowledge`：获得带引用的检索证据或 RAG 回答。
+6. `graph_search` / `read_graph` / `entity_detail`：获得知识图谱、实体关系与原文证据。
+
+**完整工具集（38 个）**
+
+| 类别 | 工具 |
+| --- | --- |
+| 知识库 | `list_knowledge_bases`、`create_knowledge_base`、`update_knowledge_base`、`delete_knowledge_base`、`scan_knowledge_base_source` |
+| 本机文件 | `list_directories`、`list_supported_files` |
+| 文档 | `list_documents`、`get_document_status`、`get_document_chunks`、`ingest_document`、`ingest_documents`、`ingest_text`、`reprocess_document`、`rebuild_document_graph`、`delete_document` |
+| RAG | `search_knowledge`、`ask_knowledge` |
+| 图谱与实体 | `graph_stats`、`graph_data`、`graph_search`、`read_graph`、`graph_insights`、`search_entities`、`entity_detail` |
+| 笔记双链 | `list_notes`、`note_links`、`note_context`、`relink_notes` |
+| 会话与反馈 | `list_chats`、`get_chat_messages`、`delete_chat`、`submit_feedback` |
+| 模型配置 | `get_runtime_settings`、`update_runtime_settings`、`list_model_presets`、`test_model_section`、`list_models` |
+
+> 删除类工具必须显式传入 `confirm=true`。模型端点与 API Key 不开放写入；`update_runtime_settings` 只允许修改检索、图谱和本体配置。所有长文本输出均做长度裁剪，避免撑爆 Agent 上下文。
+
 ## 🏗️ 架构说明
 
 ```
@@ -316,9 +374,12 @@ rag-graph-qa/
 ├── install.sh              # 依赖安装（macOS / Linux，创建根目录 .venv）
 ├── start.sh                # 一键启动（macOS / Linux）
 ├── start.bat               # 一键启动（Windows）
+├── start_mcp.sh            # MCP 服务启动（macOS / Linux）
+├── start_mcp.bat           # MCP 服务启动（Windows）
 ├── mock_server.py          # Mock OpenAI 兼容服务（无 Key 体验）
 ├── backend/
-│   ├── run.py              # 启动入口
+│   ├── run.py              # Web 服务启动入口
+│   ├── mcp_server.py       # MCP 服务启动入口
 │   ├── requirements.txt
 │   ├── app/
 │   │   ├── main.py         # FastAPI 路由

@@ -1,10 +1,4 @@
-"""端到端：真实上传 Markdown → 入库管线 → 双链落库 → 反链接接口。
 
-覆盖两类场景：
-  1. 图谱可用（关闭构建）时应解析双链；
-  2. 图谱不可用（LLM 调用失败）时，**双链仍必须建立**——否则知识图谱故障会连带
-     让 Obsidian 反链接全部消失。
-"""
 import pytest
 from fastapi.testclient import TestClient
 
@@ -40,7 +34,7 @@ Raft 是 [[分布式共识]] 的工程实现。
 
 @pytest.fixture(autouse=True)
 def _no_network_embedding(monkeypatch):
-    """向量化走假实现，不依赖外部模型；LLM 保持不可用，模拟「图谱服务故障」。"""
+
     monkeypatch.setattr(providers, "embed_texts", _fake_embed)
 
 
@@ -66,7 +60,7 @@ def test_upload_md_builds_backlinks_even_when_graph_fails(kb_id):
 
 
 def test_upload_order_does_not_matter(kb_id):
-    """先传目标后传源、或反过来，最终都应解析成功。"""
+
     with TestClient(app) as client:
         _upload(client, kb_id, [("Raft.md", NOTE_B)])
         first = client.get("/api/notes", params={"kb_id": kb_id}).json()
@@ -78,7 +72,7 @@ def test_upload_order_does_not_matter(kb_id):
 
 
 def test_same_filename_in_two_kbs_is_isolated(kb_id):
-    """同名文件分别传进两个知识库：各落 kb_{id} 目录，内容互不覆盖。"""
+
     other_kb = db.create_kb("第二知识库")
     with TestClient(app) as client:
         assert _upload(client, kb_id, [("同名笔记.md", NOTE_A)]).status_code == 200
@@ -92,9 +86,9 @@ def test_same_filename_in_two_kbs_is_isolated(kb_id):
 
 
 def test_relink_backfills_documents_uploaded_before_upgrade(kb_id):
-    """存量 .md（改造前上传，没有 note_title）点「重建双链」后应被补解析。"""
+
     doc = db.insert_document("旧笔记.md", ".md", 0, "", kb_id=kb_id)
-    path = db.legacy_document_path(doc, "旧笔记.md")  # 模拟升级前的平铺位置
+    path = db.legacy_document_path(doc, "旧笔记.md")
     path.write_text("# 旧笔记\n这段是 [[分布式共识]] 的补充说明。", encoding="utf-8")
     assert db.get_note_meta(doc)["title"] == "", "模拟改造前的存量文档"
 

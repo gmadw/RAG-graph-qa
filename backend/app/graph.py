@@ -1,4 +1,4 @@
-"""知识图谱：LLM 实体关系抽取、入库合并、查询时的实体链接与子图检索。"""
+
 import asyncio
 import itertools
 import json
@@ -9,7 +9,7 @@ from . import db
 from .config import get_settings
 from .providers import llm_json, llm_chat, ProviderError
 
-# 内置默认本体（未启用自定义本体时使用）
+
 DEFAULT_ENTITY_TYPES = "人物/组织/公司/地点/技术/产品/概念/事件/时间等"
 DEFAULT_RELATION_HINT = "简洁的动词或名词短语（如：任职于、位于、属于、开发了、支持）"
 
@@ -32,7 +32,7 @@ EXTRACT_TEMPLATE = """你是一个严谨的知识图谱信息抽取专家。请�
 
 
 def build_extract_prompt() -> str:
-    """按自定义本体配置生成抽取 prompt（未启用则用内置默认本体）。"""
+
     onto = get_settings().get("ontology", {}) or {}
     ent = (onto.get("entity_types") or "").strip()
     rel = (onto.get("relation_types") or "").strip()
@@ -100,7 +100,7 @@ def _norm_triples(raw):
 
 
 async def resolve_entity(name: str, etype: str) -> int:
-    """实体归并入库：先查别名表命中规范实体，再按名称精确匹配，最后新建。"""
+
     hit = db.resolve_entity_by_alias(name)
     if hit:
         db.bump_entity_mention(hit["id"], etype)
@@ -109,18 +109,11 @@ async def resolve_entity(name: str, etype: str) -> int:
 
 
 async def build_graph_for_doc(doc_id: int, force: bool = False) -> int:
-    """对文档 chunk 抽取三元组并入库。返回本次新增的三元组数量。
 
-    force=False（默认）：跳过已抽取过的 chunk，实现图谱增量构建；
-    force=True：先清空该文档旧图谱再全量重建。
-
-    chunk 级 LLM 抽取用 Semaphore 限流并发；实体归并与关系写入各用一次事务，
-    取代原先「每条三元组 2 次实体解析 + 1 次 commit」的 N 次 fsync。
-    """
     if force:
-        db.clear_doc_relations(doc_id)  # 先清理旧数据，防止重建叠加
+        db.clear_doc_relations(doc_id)
     conn = db.get_conn()
-    prompt = build_extract_prompt()  # 每次构建只生成一次（可能含自定义本体）
+    prompt = build_extract_prompt()
     gcfg = get_settings().get("graph", {}) or {}
     max_chunks = max(1, int(gcfg.get("max_chunks_per_run") or 500))
     concurrency = max(1, min(int(gcfg.get("extract_concurrency") or 4), 16))
@@ -148,7 +141,7 @@ async def build_graph_for_doc(doc_id: int, force: bool = False) -> int:
     )
     errors = [r for r in results if isinstance(r, BaseException)]
     if len(errors) == len(results):
-        raise errors[0]  # 全部失败才抛出，单个 chunk 失败不拖累整份文档
+        raise errors[0]
     triples = []
     for r in results:
         if isinstance(r, BaseException):
@@ -173,7 +166,7 @@ async def build_graph_for_doc(doc_id: int, force: bool = False) -> int:
 
 
 async def detect_aliases_for_doc(doc_id: int) -> int:
-    """LLM 识别同义实体并合并。返回被合并的实体数量。"""
+
     ids = db.doc_entity_ids(doc_id, limit=200)
     if len(ids) < 2:
         return 0
@@ -200,7 +193,7 @@ async def detect_aliases_for_doc(doc_id: int) -> int:
         members = [by_name[g] for g in group if isinstance(g, str) and g in by_name]
         if len(members) < 2:
             continue
-        # 规范实体取提及次数最多的；别名实体不得与规范实体同类不同物（已在 prompt 约束）
+
         canonical = max(members, key=lambda m: m.get("mention_count", 0))
         others = [m["id"] for m in members if m["id"] != canonical["id"]]
         db.merge_entities(canonical["id"], others)
@@ -209,7 +202,7 @@ async def detect_aliases_for_doc(doc_id: int) -> int:
 
 
 async def describe_entities_for_doc(doc_id: int, limit: int = 60) -> int:
-    """为文档相关且暂无描述的实体批量生成 LLM 描述。返回更新数量。"""
+
     conn = db.get_conn()
     kb_id = (db.get_document(doc_id) or {}).get("kb_id")
     ids = db.doc_entity_ids(doc_id, limit=limit)
@@ -253,9 +246,7 @@ async def describe_entities_for_doc(doc_id: int, limit: int = 60) -> int:
 
 
 async def link_entities(query: str, kb_id: int = None):
-    """问题 → 实体链接（图数据库中匹配到的实体 id 列表）。
-    指定 kb_id 时仅保留参与该知识库关系网络的实体，避免跨库串味。
-    返回 (实体列表, usage)。"""
+
     raw, usage = await llm_json(
         [{"role": "user", "content": LINK_PROMPT + query}],
         max_tokens=200,
@@ -265,7 +256,7 @@ async def link_entities(query: str, kb_id: int = None):
     if isinstance(raw, list):
         keywords = [str(k).strip() for k in raw if str(k).strip()][:6]
     if not keywords:
-        # 退化：直接用问题做模糊匹配
+
         keywords = [query.strip()[:20]]
     matched_ids = {}
     for kw in keywords:
@@ -275,7 +266,7 @@ async def link_entities(query: str, kb_id: int = None):
     if kb_id is not None:
         in_kb = db.entity_ids_in_kb(kb_id)
         matched = [e for e in matched if e["id"] in in_kb]
-    # 自定义本体开启"检索按类型过滤"时，仅保留配置类型内的实体
+
     onto = get_settings().get("ontology", {}) or {}
     if onto.get("enabled") and onto.get("filter_search"):
         types = _split_types(onto.get("entity_types"))
@@ -287,20 +278,12 @@ async def link_entities(query: str, kb_id: int = None):
 
 
 def _split_types(text: str) -> list:
-    """本体类型字符串（换行/逗号分隔）→ 列表。"""
+
     return [t.strip() for t in (text or "").replace("，", ",").replace(",", "\n").split("\n") if t.strip()]
 
 
 async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = None):
-    """图检索：实体链接 → 子图扩展 → 收集关联 chunk 与三元组路径。
-    指定 kb_id 时子图扩展与分块补充都限制在该知识库内。
 
-    返回：
-      chunks: [{chunk_id, doc_id, text, score}]
-      triples: ["A --关系--> B", ...]
-      entities: 匹配到的实体名列表
-      usage: 本次检索的 LLM 调用用量（可为 None）
-    """
     ents, link_usage = await link_entities(query, kb_id=kb_id)
     if not ents:
         return {"chunks": [], "triples": [], "entities": [], "edges": [], "node_ids": [],
@@ -310,12 +293,12 @@ async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = N
     kb_doc_sub = "(SELECT id FROM documents WHERE kb_id=?)"
     frontier = {e["id"]: e for e in ents}
     visited = set(frontier.keys())
-    chunk_score = {}   # chunk_id -> score
+    chunk_score = {}
     triples = []
-    edges = []         # 结构化边，供「图谱可读化」渲染自然语言叙述
+    edges = []
     ent_names = {e["name"] for e in ents}
 
-    # 实体名缓存：同一实体在多跳扩展里会被反复取名称，避免逐条 N+1 查询
+
     name_cache = {e["id"]: e["name"] for e in ents}
 
     def ent_name(eid):
@@ -327,7 +310,7 @@ async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = N
     for hop in range(max(1, min(hops, 3))):
         if not frontier:
             break
-        # head/tail 各一组 IN，绑定变量是 2N；显式截断避免稠密图撞 999 上限。
+
         ids = tuple(sorted(frontier.keys())[:db.MAX_GRAPH_ENTITIES])
         marks = ",".join("?" * len(ids))
         if kb_id is None:
@@ -343,7 +326,7 @@ async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = N
                 f"AND doc_id IN {kb_doc_sub} LIMIT 400",
                 ids + ids + (kb_id,),
             ).fetchall()
-        # 一次批量取回本跳新出现的实体详情，取代「每条边 2 次 SELECT」的 N+1
+
         new_ids = {
             eid for r in rows for eid in (r["head_id"], r["tail_id"])
             if eid is not None and eid not in visited and eid not in name_cache
@@ -375,14 +358,14 @@ async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = N
                 if triple_txt not in triples:
                     triples.append(triple_txt)
             if r["chunk_id"] is not None:
-                # 起点实体的 chunk 权重高，扩展跳数衰减
+
                 base = 1.0 if hop == 0 else 0.5 / hop
                 chunk_score[r["chunk_id"]] = chunk_score.get(r["chunk_id"], 0.0) + base
         frontier = next_frontier
         if hop == 0 and len(chunk_score) >= top_k * 3:
             break
 
-    # 补充：匹配实体（含别名）自身出现的 chunk（文本包含实体名或别名）
+
     for e in ents:
         names = [e["name"]] + db.entity_aliases_list(e["id"])
         for nm in names:
@@ -419,7 +402,7 @@ async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = N
             "edges": edges, "node_ids": sorted(visited), "usage": link_usage}
 
 
-# ---------------- 图谱补全（graph completion） ----------------
+
 
 COMPLETE_PROMPT = """你是知识图谱补全专家。下面给出若干实体对及它们的共同邻居（JSON 数组），
 请判断哪些实体对之间存在合理的隐含关系（原文未明说但可依据共同邻居推出的关系）。
@@ -451,7 +434,7 @@ COMPLETE_QUERY_PROMPT = """你是知识图谱补全专家。下面是用户问�
 
 
 async def complete_graph_for_doc(doc_id: int, max_new: int = 20) -> int:
-    """离线图谱补全：用共同邻居启发式找候选缺失边，交 LLM 确认后入库（inferred=1）。"""
+
     conn = db.get_conn()
     ids = db.doc_entity_ids(doc_id, limit=300)
     if len(ids) < 3:
@@ -489,7 +472,7 @@ async def complete_graph_for_doc(doc_id: int, max_new: int = 20) -> int:
     if not candidates:
         return 0
 
-    # 名称映射需覆盖全图节点：共同邻居可能不在候选实体对中
+
     node_ids = sorted(G.nodes())
     marks2 = ",".join("?" * len(node_ids))
     erows = conn.execute(
@@ -534,8 +517,7 @@ async def complete_graph_for_doc(doc_id: int, max_new: int = 20) -> int:
 
 
 async def complete_subgraph(query: str, triples: list):
-    """在线图谱补全：基于检索到的三元组，推理与问题相关的隐含关系（不写入库）。
-    返回 (推断三元组列表, usage)。"""
+
     if not triples:
         return [], None
     try:
@@ -562,14 +544,10 @@ async def complete_subgraph(query: str, triples: list):
     return out[:6], usage
 
 
-# ---------------- 图谱洞察（insights） ----------------
+
 
 async def graph_insights(query: str, hops: int = 2, top_k: int = 8, kb_id: int = None) -> dict:
-    """图谱洞察：围绕问题实体做社群发现与中心性分析，产出结构化分析作为检索上下文。
-    指定 kb_id 时仅分析该知识库的图谱子图。
 
-    返回结构与 graph_search 一致（chunks 为洞察文本，chunk_id/doc_id 为 None/0）。
-    """
     conn = db.get_conn()
     kb_doc_sub = "(SELECT id FROM documents WHERE kb_id=?)"
     ents, link_usage = await link_entities(query, kb_id=kb_id)
@@ -628,14 +606,14 @@ async def graph_insights(query: str, hops: int = 2, top_k: int = 8, kb_id: int =
     name_map = {r["id"]: r["name"] for r in erows}
     type_map = {r["id"]: r["type"] for r in erows}
 
-    # 中心性：度数中心性（大规模子图上近似）
+
     try:
         centrality = nx.degree_centrality(G)
     except Exception:
         centrality = {}
     top_central = sorted(centrality.items(), key=lambda x: -x[1])[:10]
 
-    # 社群发现：贪心模块度（图太小时跳过）
+
     communities = []
     if G.number_of_nodes() >= 6:
         try:
@@ -643,7 +621,7 @@ async def graph_insights(query: str, hops: int = 2, top_k: int = 8, kb_id: int =
         except Exception:
             communities = []
 
-    # 桥接分析：介数中心性 top（连接不同社群的关键节点）
+
     bridges = []
     if G.number_of_nodes() >= 8:
         try:

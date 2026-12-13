@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""代表性 CPU 负载：模拟「批量入库 + 连续问答」的服务端计算部分（不含模型/网络 I/O）。
 
-用途：给 fast-anything 做热点扫描与前后对比的基准负载。
-  python scripts/perf_workload.py            # 默认规模，约 20~40s
-  python scripts/perf_workload.py --scale 2  # 放大一倍
-
-不写用户数据库：把 backend/data/app.db 复制到临时目录，通过 RAG_DATA_DIR 隔离。
-"""
 import argparse
 import os
 import random
@@ -56,7 +49,7 @@ def _has_col(conn, table, col) -> bool:
 
 
 def build_docs(chunks: list, count: int, chars: int) -> list:
-    """把真实分块拼成接近单本书规模的文档文本，并混入真实 OCR 噪声。"""
+
     random.seed(7)
     out = []
     for i in range(count):
@@ -66,7 +59,7 @@ def build_docs(chunks: list, count: int, chars: int) -> list:
             parts.append(c)
             size += len(c) + 2
         text = "\n\n".join(parts)
-        # 约 1/8 的页是 OCR 复读/版式噪声页（真实扫描件的常见比例）
+
         if i % 8 == 0:
             text = (
                 "<BLOCK>image[1,2,3,4]<FORK>"
@@ -105,7 +98,7 @@ def main() -> None:
     doc_count = int(400 * args.scale)
     docs = build_docs(chunks, doc_count, doc_chars)
 
-    # ---------- 阶段 1：批量入库（解析后清洗 → 分块 → 分块级质检 → 笔记解析） ----------
+
     total_chunks = 0
     for i, text in enumerate(docs):
         cleaned = providers.clean_ocr_text(text)
@@ -121,7 +114,7 @@ def main() -> None:
             notes.extract_links(body)
             notes.extract_tags(body)
 
-    # ---------- 阶段 2：连续问答（上下文预算、融合排序、图谱解读） ----------
+
     entities = db.get_conn().execute("SELECT id, name, type FROM entities").fetchall()
     rels = db.get_conn().execute(
         "SELECT head_id, tail_id, relation, chunk_id, kind, inferred FROM relations"
@@ -152,7 +145,12 @@ def main() -> None:
         if seeds_pool:
             seeds = {seeds_pool[(q + k) % len(seeds_pool)] for k in range(2)}
             paths = gc._relation_paths(G, seeds, names)
-            gc._communities(G, names, seeds)
+            near = set(seeds)
+            for s in seeds:
+                if s in G:
+                    near.update(G.successors(s))
+                    near.update(G.predecessors(s))
+            gc._communities(G.subgraph(near), names, seeds)
             gc._render([names.get(s, "?") for s in seeds], [], paths, [], "", {})
 
     print(f"[workload] docs={len(docs)} chars/篇={doc_chars} chunks={total_chunks} queries={q_count}")

@@ -1,4 +1,4 @@
-"""RAG 编排：检索（向量/图谱/图谱解读/混合/联网）→ 重排 → 带引用的流式生成。"""
+
 import asyncio
 import json
 import re
@@ -82,8 +82,7 @@ REWRITE_PROMPT = """你是查询改写助手。你的任务：根据对话历史
 
 
 async def rewrite_query(query: str, history: list):
-    """多轮对话指代消解：结合历史把当前问题改写为可独立检索的问句。
-    返回 (改写后问题, usage)；失败时返回原文。"""
+
     recent = [
         h for h in (history or [])
         if h.get("role") in ("user", "assistant") and (h.get("content") or "").strip()
@@ -108,7 +107,7 @@ async def rewrite_query(query: str, history: list):
     except ProviderError:
         return query, None
     text = (text or "").strip().strip('"“”').strip()
-    # 异常输出（过长/空/换行堆叠）时退回原问题（调用本身已消耗，usage 照常返回）
+
     if not text or len(text) > 200 or text.count("\n") > 2:
         return query, usage
     return text, usage
@@ -137,7 +136,7 @@ WEB_QUERY_PROMPT = """你是联网搜索查询构造助手。请把【用户当�
 
 搜索查询："""
 
-# 兜底去词：疑问词、指代词和虚词，避免把整句口语直接丢给搜索引擎
+
 _WEB_STOPWORDS = re.compile(
     r"(请问|帮我|一下|这篇文章|该文章|本文|这篇|这段|这个|那个|这些|那些|"
     r"是什么|是哪个|是哪些|为什么|怎么样|怎么|如何|是否|是|的|了|吗|呢|吧|啊|呀|"
@@ -147,7 +146,7 @@ _WEB_STOPWORDS = re.compile(
 
 
 def _query_context(chunks, limit: int = 2, chars: int = 400) -> str:
-    """取本地检索到的前几段资料，用于消解问题中的指代。"""
+
     parts = []
     for c in chunks or []:
         if c.get("source") == "web":
@@ -161,7 +160,7 @@ def _query_context(chunks, limit: int = 2, chars: int = 400) -> str:
 
 
 def _history_context(history, limit: int = 4, chars: int = 240) -> str:
-    """最近几轮对话摘要：让联网检索式能沿用历史里的实体、范围与追问意图。"""
+
     lines = []
     for h in (history or [])[-limit:]:
         if not isinstance(h, dict) or h.get("role") not in ("user", "assistant"):
@@ -175,7 +174,7 @@ def _history_context(history, limit: int = 4, chars: int = 240) -> str:
 
 
 def _clean_search_query(text: str) -> str:
-    """清洗模型输出的搜索词：只取一行、去标点包装、拒绝异常输出。"""
+
     line = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
     line = line.strip().strip('"“”『』「」`').strip()
     line = re.sub(r"^(搜索查询|查询|关键词)[:：]\s*", "", line)
@@ -188,8 +187,7 @@ def _clean_search_query(text: str) -> str:
 
 
 def _fallback_web_query(question: str, chunks, history=None) -> str:
-    """模型不可用时的兜底：去掉疑问/指代词；有指代时优先补本地资料主题，
-    纯联网模式没有本地资料就补上一轮用户问题里的主题。"""
+
     q = _WEB_STOPWORDS.sub(" ", question or "")
     q = re.sub(r"\s+", " ", q).strip() or (question or "").strip()
     title = ""
@@ -214,12 +212,7 @@ def _fallback_web_query(question: str, chunks, history=None) -> str:
 
 
 async def build_web_query(query: str, chunks, history=None) -> tuple:
-    """构造联网检索式：结合对话历史与本地检索资料，把指代和追问意图补全。
 
-    返回 (检索式, usage)；模型不可用或输出异常时退回规则兜底。
-    注意：纯联网模式没有本地检索资料，此时曾直接退回「抠关键词」，
-    多轮追问必然搜偏——现在只要有对话历史，仍由模型结合上下文构造。
-    """
     ctx = _query_context(chunks)
     hist = _history_context(history)
     if not ctx and not hist:
@@ -235,10 +228,10 @@ async def build_web_query(query: str, chunks, history=None) -> tuple:
                 [{"role": "user", "content": prompt}],
                 stream=False,
                 temperature=0.0,
-                max_tokens=200,  # 推理模型会先消耗思考 token，80 容易只剩空输出
+                max_tokens=200,
                 return_usage=True,
             ),
-            timeout=15,  # 查询改写不能拖慢联网搜索；超时直接用规则兜底
+            timeout=15,
         )
     except (ProviderError, asyncio.TimeoutError):
         return _fallback_web_query(query, chunks, history), None
@@ -246,7 +239,7 @@ async def build_web_query(query: str, chunks, history=None) -> tuple:
 
 
 def _rrf_merge(result_lists, k=60):
-    """Reciprocal Rank Fusion 合并多路检索结果。"""
+
     scores = {}
     meta = {}
     for results in result_lists:
@@ -265,7 +258,7 @@ def _rrf_merge(result_lists, k=60):
 
 
 def _add_usage(dst: dict, src: dict | None):
-    """把一次模型调用的 usage 累加进汇总字典。"""
+
     if not src:
         return
     for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
@@ -279,11 +272,7 @@ def _new_usage() -> dict:
 
 
 def _effective_top_k(base: int, window: int) -> int:
-    """按模型原生上下文窗口扩容引用条数。
 
-    每 32K 窗口多给 1 条（1M 窗口 → 基础 6 条 + 24 = 30 条），上限 40 条。
-    窗口未知或很小（≤32K）时完全保持用户设定，避免本地小模型被塞爆。
-    """
     base = max(1, int(base or 1))
     if window <= 0:
         return base
@@ -292,20 +281,14 @@ def _effective_top_k(base: int, window: int) -> int:
 
 async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
                    web: bool = False, history: list = None):
-    """检索 + 可选重排。返回 (chunks, graph_ctx, aux_usage, web_ctx)。
-    模式：vector 纯向量 / graph 纯图谱 / graph_read 图谱解读（实体卡片+路径+社群）/
-          hybrid 混合（RRF 融合）/ insights 图谱洞察（社群+中心性分析）/
-          natural 纯模型（不检索）/ web 仅联网搜索（由「纯模型问答 + 联网搜索」组合进入）。
-    指定 kb_id 时仅在该知识库范围内检索；web=True 时额外抓取网页结果并追加到 chunks。
-    graph_ctx 额外携带 narrative（图谱自然语言解读）与 notes（笔记反链接上下文）。
-    """
+
     cfg = get_settings()
     rcfg = cfg.get("retrieval", {})
     mode = mode_override or rcfg.get("mode", "hybrid")
     top_k = int(rcfg.get("top_k", 6))
     hops = int(rcfg.get("graph_hops", 2))
     if rcfg.get("use_native_context", True):
-        # 窗口 1M 的模型没必要只喂 6 条片段；窗口未知时该函数原样返回
+
         top_k = _effective_top_k(top_k, context_window_tokens(cfg.get("llm") or {}))
 
     graph_ctx = {"triples": [], "entities": [], "narrative": "", "notes": "", "paths": []}
@@ -333,7 +316,7 @@ async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
         }
         chunks = g["chunks"]
     elif mode == "graph_read":
-        # 图谱解读：向量兜底 + 子图叙述化。只做一次实体链接（在 read_graph 内部）
+
         vec_hits, _, u = await vector_search(query, top_k=top_k, kb_id=kb_id)
         _add_usage(aux, u)
         g = await gc.read_graph(query, kb_id=kb_id, hops=hops, max_chunks=top_k + 2)
@@ -366,14 +349,14 @@ async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
         }
         chunks = _rrf_merge([vec_hits, g["chunks"]])[: top_k + 3]
 
-    # 在线图谱补全：为图谱上下文补充 LLM 推理出的隐含关系
+
     if cfg.get("graph", {}).get("completion") and mode in ("graph", "graph_read", "hybrid", "insights"):
         inferred, u = await kg.complete_subgraph(query, graph_ctx["triples"])
         _add_usage(aux, u)
         if inferred:
             graph_ctx["triples"] = graph_ctx["triples"] + inferred
 
-    # 反馈学习：被点赞的 chunk 加分、被点踩的减分（重排前生效）
+
     votes = await asyncio.to_thread(db.chunk_vote_scores)
     if votes:
         for c in chunks:
@@ -400,9 +383,9 @@ async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
     else:
         chunks = chunks[:top_k]
 
-    # 联网搜索放在本地检索与重排之后：网页结果不参与向量/图谱排序，
-    # 但会作为额外引用追加进上下文。搜索词先结合本地资料消解「这篇文章」等指代，
-    # 避免把整句口语丢给搜索引擎导致只命中首个词（如只搜「这」）。
+
+
+
     if web:
         from . import websearch
         web_query, wq_usage = await build_web_query(query, chunks, history)
@@ -416,11 +399,11 @@ async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
             web_chunks = got.get("chunks") or []
             chunks = chunks + web_chunks
             web_ctx["count"] = len(web_chunks)
-        except Exception as e:  # 网络不可用/被限流时降级为仅知识库回答
+        except Exception as e:
             web_ctx["error"] = (str(e).strip() or type(e).__name__)[:200]
 
-    # Obsidian 反链接：命中的笔记要带上「谁引用了它、它链接到谁」，
-    # 让模型理解知识点在知识网络中的位置，而不是孤立段落。
+
+
     if mode != "web":
         graph_ctx["notes"] = await asyncio.to_thread(
             note_mod.context_for_chunks, chunks, kb_id
@@ -429,22 +412,18 @@ async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
 
 
 def build_context(chunks, graph_ctx, max_chars=6000):
-    """构建带编号的参考资料上下文。
 
-    顺序即优先级：图谱解读在最前（模型先读到结构化事实，多跳推理更稳），
-    其次是带编号的原文分块（引用编号与前端一一对应），最后是三元组与笔记反链接。
-    """
     parts = []
     narrative = (graph_ctx or {}).get("narrative") or ""
     used = 0
     if narrative:
         n = narrative[:1800]
         parts.append(n)
-        used += len(n)  # 图谱解读此前未计入预算，会让实际上下文超出 max_chars
-    # 联网结果排在 chunks 末尾，本地分块很容易把预算吃光导致网页证据一条都进不去。
-    # 按剩余网页块的体量预留最多一半篇幅，保证模型真能读到搜到的网页正文。
+        used += len(n)
+
+
     web_count = sum(1 for c in (chunks or []) if c.get("source") == "web")
-    reserve = min(max_chars // 2, web_count * 1600)  # 每条约 1500 正文 + 来源标记
+    reserve = min(max_chars // 2, web_count * 1600)
     for i, c in enumerate(chunks, 1):
         is_web = c.get("source") == "web"
         text = (c.get("text") or "")[:1500 if is_web else 1200]
@@ -458,14 +437,14 @@ def build_context(chunks, graph_ctx, max_chars=6000):
         if avail <= 0:
             if is_web:
                 break
-            # 保留编号占位：refs_payload 仍会给这一块编号，正文里若直接消失，
-            # 模型会把后面的编号错当成这一条，引用张冠李戴。占位不计入预算，
-            # 否则会把后面的网页证据也挤掉。
+
+
+
             parts.append(f"[{i}] （该段因上下文篇幅限制未纳入）")
             continue
         text = text[:avail]
         parts.append(f"[{i}] {text}")
-        used += len(f"[{i}] {text}")  # 编号前缀此前未计入，实际上下文会超预算
+        used += len(f"[{i}] {text}")
     ctx = "\n\n".join(parts)
     if graph_ctx.get("triples"):
         trip = "\n".join(f"- {t}" for t in graph_ctx["triples"][:40])
@@ -476,7 +455,7 @@ def build_context(chunks, graph_ctx, max_chars=6000):
 
 
 def refs_payload(chunks, graph_ctx):
-    """引用来源元数据（前端展示用）。文档名一次批量取回，避免逐条 SQL。"""
+
     conn = db.get_conn()
     doc_ids = set()
     for c in chunks:
@@ -521,13 +500,13 @@ def refs_payload(chunks, graph_ctx):
 
 
 def _refs_and_context(chunks, graph_ctx, max_chars):
-    """供线程池一次调用：同时产出引用元数据与带编号的参考资料。"""
+
     return refs_payload(chunks, graph_ctx), build_context(chunks, graph_ctx, max_chars=max_chars)
 
 
 def _compose_stats(model_name: str, messages, answer_text: str, usage: dict | None,
                    t0: float, ttft_ms) -> dict:
-    """汇总回答生成的 token 用量与速率。上游未返回 usage 时按字符数估算。"""
+
     if usage:
         p = int(usage.get("prompt_tokens") or 0)
         c = int(usage.get("completion_tokens") or 0)
@@ -541,10 +520,10 @@ def _compose_stats(model_name: str, messages, answer_text: str, usage: dict | No
     gen_ms = None if ttft_ms is None else max(1, latency_ms - ttft_ms)
     tps = None
     if gen_ms and c > 0:
-        # 「输出速度」只统计用户看得见的正文，与前端实时速率同口径：
-        # - 供应商单独回报思考 token 时用真实正文数（c - rt）；
-        # - 否则按正文字符估算：思考段（reasoning_content / <think>）从不出现在
-        #   正文里，天然不进速度，也不会被 usage 口径问题放大成天价数字。
+
+
+
+
         body = c - rt if 0 < rt < c else estimate_tokens(answer_text)
         if body > 0:
             tps = round(body / (gen_ms / 1000), 1)
@@ -564,20 +543,15 @@ def _compose_stats(model_name: str, messages, answer_text: str, usage: dict | No
 
 async def answer_stream_events(query: str, history: list, mode_override: str = None,
                               kb_id: int = None, web: bool = False, reasoning: str = None):
-    """生成器：依次 yield SSE 事件 dict。
-    事件：meta（引用/模式）→ 多个 delta → stats（模型用量与速率）→ done / error
-    kb_id 用于限定本次问答检索的知识库范围；web=True 时启用免费联网搜索。
-    reasoning：本次问答的思考深度覆盖（off/minimal/low/medium/high），
-    None 表示沿用设置里的 llm.reasoning_level。
-    """
+
     cfg = get_settings()
     mode = mode_override or cfg.get("retrieval", {}).get("mode", "hybrid")
     model_name = (cfg.get("llm") or {}).get("model") or "?"
     window = context_window_tokens(cfg.get("llm") or {})
     t_total0 = time.perf_counter()
 
-    # 纯模型问答：不走检索，直接用模型自身知识回答。
-    # 若同时开启联网搜索，则退化为「仅联网模式」，把网页结果作为参考资料。
+
+
     if mode == "natural" and not web:
         yield {
             "event": "meta",
@@ -601,7 +575,7 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
         try:
             stream = await llm_chat(messages, stream=True, temperature=0.3, reasoning=reasoning)
             async for piece, u in stream:
-                # 只在真正收到正文时记首字延迟：仅含 usage 的空分块不算首字
+
                 if ttft_ms is None and piece:
                     ttft_ms = round((time.perf_counter() - t0) * 1000)
                 if u:
@@ -617,10 +591,10 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
         yield {"event": "done", "data": {}}
         return
 
-    # 「纯模型问答 + 联网搜索」：只用网页结果，不查本地知识库
+
     effective_mode = "web" if mode == "natural" else mode
 
-    # 多轮对话：先把当前问题改写成可独立检索的问句（指代消解）
+
     aux = _new_usage()
     search_query, rw_usage = await rewrite_query(query, history)
     _add_usage(aux, rw_usage)
@@ -634,8 +608,8 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
         yield {"event": "error", "data": {"message": f"检索失败：{e}"}}
         return
 
-    # 引用元数据与上下文都涉及同步 SQL / 字符串拼接，合并成一次线程池调用。
-    # 篇幅预算按模型原生上下文窗口换算：1M 窗口的模型不该只拿到 6000 字资料。
+
+
     max_ctx = context_budget_chars(cfg, web=any(c.get("source") == "web" for c in chunks))
     refs, ctx = await asyncio.to_thread(_refs_and_context, chunks, graph_ctx, max_ctx)
     yield {
@@ -662,7 +636,7 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
         else:
             msg = "知识库中暂无与该问题相关的信息。请先上传文档，或尝试更换检索模式 / 关键词。"
         yield {"event": "delta", "data": {"text": msg}}
-        # 无生成调用，但检索辅助调用的开销照常呈现
+
         yield {"event": "stats", "data": {
             "model": model_name, "prompt_tokens": 0, "completion_tokens": 0,
             "total_tokens": 0, "aux_tokens": aux["total_tokens"],
@@ -677,8 +651,8 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
     messages = [{"role": "system", "content": system_prompt}]
     for h in history[-6:]:
         messages.append({"role": h["role"], "content": h["content"]})
-    # 把「指代消解后的独立问题」与本次检索式显式写进用户消息：
-    # 只有 history 时，模型容易把网页摘要当成孤立问题，忽略追问的真实对象。
+
+
     hint = ""
     if search_query and search_query != query:
         hint += f"【当前问题的独立表述（已按对话历史消解指代）】\n{search_query}\n\n"
@@ -694,7 +668,7 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
     try:
         stream = await llm_chat(messages, stream=True, temperature=0.3, reasoning=reasoning)
         async for piece, u in stream:
-            # 只在真正收到正文时记首字延迟：仅含 usage 的空分块不算首字
+
             if ttft_ms is None and piece:
                 ttft_ms = round((time.perf_counter() - t0) * 1000)
             if u:
@@ -708,7 +682,7 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
             yield {"event": "error", "data": {"message": f"LLM 调用失败：{e}"}}
         return
     if not "".join(full).strip():
-        # 兜底：流式客户端若返回完全空的分块序列（且自动续写也没救回来），给出可排查的提示
+
         hint = "（未收到回答正文：模型流式响应为空。可在「模型设置」调大生成上限与续写轮数，或调小引用条数后重试。）"
         full.append(hint)
         yield {"event": "delta", "data": {"text": hint}}

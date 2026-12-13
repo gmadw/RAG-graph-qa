@@ -1,7 +1,4 @@
-"""API 路由测试：笔记列表/反链接/重建双链/图解读/统计（进程内 TestClient）。
 
-不依赖外部模型服务：conftest 已把模型端点置空，图解读会自动走规则兜底。
-"""
 from fastapi.testclient import TestClient
 
 from app import db, notes
@@ -40,7 +37,7 @@ def test_notes_api_lists_notes_and_stats(kb_id):
     assert body["stats"]["notes"] == 2
     assert {n["title"] for n in body["notes"]} == {"分布式共识", "Raft"}
 
-    # 未建边前两条链接都处于未解析状态
+
     assert body["stats"]["unresolved"] == 2
 
 
@@ -50,7 +47,7 @@ def test_relink_api_creates_edges_and_is_repeatable(kb_id):
         first = client.post("/api/notes/relink", json={"kb_id": kb_id}).json()
         second = client.post("/api/notes/relink", json={"kb_id": kb_id}).json()
     assert first["edges"] == 2
-    assert second["edges"] == 2          # 幂等：重复重建不会让边翻倍
+    assert second["edges"] == 2
     assert second["stats"]["resolved"] == 2
 
 

@@ -1,4 +1,4 @@
-"""FastAPI 入口：文档、图谱、聊天（SSE 流式）、设置等全部路由。"""
+
 import asyncio
 import hashlib
 import json
@@ -16,21 +16,21 @@ from .providers import test_section, list_models, ProviderError
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 FRONTEND = ROOT / "frontend"
-# 打包成二进制程序后前端资源在解包目录里，用 RAG_FRONTEND 指向实际位置
+
 if os.environ.get("RAG_FRONTEND"):
     FRONTEND = Path(os.environ["RAG_FRONTEND"])
 
-# 后台生成任务：客户端断开 SSE 后仍要跑完并落库。
-# 模块级 set 持有强引用，避免任务结束前被事件循环回收。
+
+
 _BACKGROUND_TASKS: set = set()
 
 app = FastAPI(title="RAG Graph QA", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
-    # 默认只放行本机来源（任意端口，便于开发/预览）：服务可能被 --host 0.0.0.0
-    # 暴露到局域网，CORS 全开会让任意网页从访问者的浏览器静默调用
-    # 删除文档 / 改设置等破坏性接口（drive-by localhost 攻击）。
-    # 需要跨机调试时用环境变量 RAG_CORS_ORIGINS 显式列出允许的来源（逗号分隔）。
+
+
+
+
     allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
     allow_origins=[o.strip() for o in os.environ.get("RAG_CORS_ORIGINS", "").split(",") if o.strip()],
     allow_credentials=False,
@@ -40,13 +40,7 @@ app.add_middleware(
 
 @app.middleware("http")
 async def frontend_no_cache(request, call_next):
-    """前端资源强制协商缓存。
 
-    Starlette 的 FileResponse / StaticFiles 默认只发 etag + last-modified、不发
-    Cache-Control，浏览器会走「启发式缓存」直接用旧副本，导致改了前端刷新页面
-    看到仍是旧界面。这里显式要求每次回源校验：文件未变则 304（几乎无开销），
-    变了立即拿到新版本。
-    """
     response = await call_next(request)
     path = request.url.path
     if path == "/" or path.startswith("/static/") or path.endswith(
@@ -57,7 +51,7 @@ async def frontend_no_cache(request, call_next):
     return response
 
 
-# 上传与文件夹扫描共用同一份受支持类型，避免两处白名单漂移
+
 ALLOWED_SUFFIXES = folder_source.SUPPORTED_SUFFIXES
 
 
@@ -66,14 +60,14 @@ def startup():
     db.init_db()
 
 
-# ---------------- 前端 ----------------
+
 
 @app.get("/")
 def index():
     return FileResponse(FRONTEND / "index.html")
 
 
-# ---------------- 设置 ----------------
+
 
 @app.get("/api/presets")
 def presets():
@@ -110,11 +104,7 @@ async def test_conn(section: str):
 
 @app.get("/api/settings/models/{section}")
 async def probe_models(section: str):
-    """探测模型列表（GET {base_url}/models），附带各模型的原生上下文窗口与输出上限。
 
-    前端约定：先保存设置再调用，这样打码后的 Key 不必在浏览器里还原成明文。
-    失败也返回 200 + ok=false，前端直接把 error 显示在表单里即可。
-    """
     if section not in ("llm", "embedding", "rerank", "ocr"):
         raise HTTPException(400, "section 必须是 llm/embedding/rerank/ocr")
     try:
@@ -123,13 +113,13 @@ async def probe_models(section: str):
         return {"ok": False, "models": [], "error": str(e)}
 
 
-# ---------------- 知识库 ----------------
+
 
 class KbIn(BaseModel):
     name: str
-    # 默认 None：PUT 时前端只传 name，不应把已有描述冲成空串
+
     description: str | None = None
-    # 文件夹来源：创建时传入绝对路径即原地索引该目录，不再复制文件
+
     source_dir: str | None = None
 
 
@@ -157,7 +147,7 @@ async def create_kb(body: KbIn, background: BackgroundTasks):
     try:
         result = await asyncio.to_thread(folder_source.sync_kb, kb_id)
     except (ValueError, OSError) as e:
-        # 校验通过后目录又被移走/无权读取：知识库保留，用户可稍后重新扫描
+
         return {"ok": True, "id": kb_id, "source_dir": source_dir, "scan_error": str(e)}
     background.add_task(_run_folder_pipeline, kb_id, result.pop("process_ids"))
     return {"ok": True, "id": kb_id, "scan": result}
@@ -188,14 +178,11 @@ def delete_kb(kb_id: int):
 
 @app.post("/api/kbs/{kb_id}/source/scan")
 async def scan_kb_source(kb_id: int, background: BackgroundTasks):
-    """重新扫描文件夹来源：新增入库、变更重解析、已删除的只移出索引。
 
-    只统计与建记录，耗时的解析/向量化交给后台管线，前端轮询文档状态即可。
-    """
     if not db.kb_exists(kb_id):
         raise HTTPException(404, "知识库不存在")
     try:
-        # 与解析管线互斥：避免扫描把正在处理的文档删掉或重置
+
         async with _pipeline_lock:
             result = await asyncio.to_thread(folder_source.sync_kb, kb_id)
     except (ValueError, OSError) as e:
@@ -206,11 +193,7 @@ async def scan_kb_source(kb_id: int, background: BackgroundTasks):
 
 @app.get("/api/fs/dirs")
 def browse_dirs(path: str = ""):
-    """给「选择文件夹」用的后端目录浏览器：只列目录名，不读取任何文件内容。
 
-    浏览器安全模型不允许网页拿到本地绝对路径，因此由本机后端代为列目录；
-    服务无鉴权，局域网暴露时请配合 --host 127.0.0.1 使用。
-    """
     raw = (path or "").strip().strip('"').strip("'")
     if raw:
         try:
@@ -254,9 +237,9 @@ def browse_dirs(path: str = ""):
     }
 
 
-# ---------------- 文档 ----------------
 
-# 上传硬限制：服务无鉴权，磁盘是「匿名可写」资源，必须有硬上限防填盘 DoS
+
+
 MAX_UPLOAD_FILES = 20
 MAX_UPLOAD_MB = int(os.environ.get("RAG_MAX_UPLOAD_MB", "100"))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
@@ -272,12 +255,12 @@ async def upload(files: list[UploadFile] = File(...), kb_id: int | None = None,
         kb_id = kbs[0]["id"] if kbs else None
     elif not db.kb_exists(kb_id):
         raise HTTPException(400, "指定的知识库不存在")
-    # 先整体校验文件类型再落盘：避免批量上传里前面的文件已保存、
-    # 后面一个非法文件触发 400 时，已保存的文件卡在 pending 永不处理
+
+
     rejected = []
     prepared = []
     for f in files:
-        # 仅取文件名，剥离任何路径成分，避免 ../ 路径穿越
+
         safe_name = Path((f.filename or "upload").replace("\\", "/")).name or "upload"
         suffix = Path(safe_name).suffix.lower()
         if suffix not in ALLOWED_SUFFIXES:
@@ -312,7 +295,7 @@ async def upload(files: list[UploadFile] = File(...), kb_id: int | None = None,
                     hasher.update(buf)
                     out.write(buf)
         except HTTPException:
-            # 大小超限：与写盘失败同样回滚，原样透传 413
+
             db.delete_document(doc_id)
             try:
                 dest.unlink()
@@ -320,7 +303,7 @@ async def upload(files: list[UploadFile] = File(...), kb_id: int | None = None,
                 pass
             raise
         except Exception:
-            # 写盘失败：回滚刚创建的记录与半截文件，避免残留 pending 文档
+
             db.delete_document(doc_id)
             try:
                 dest.unlink()
@@ -330,7 +313,7 @@ async def upload(files: list[UploadFile] = File(...), kb_id: int | None = None,
         content_hash = hasher.hexdigest()
         dup = db.find_document_by_hash(content_hash, kb_id=kb_id)
         if dup:
-            # 同一知识库内内容已存在：回滚刚创建的记录与文件
+
             db.delete_document(doc_id)
             try:
                 dest.unlink()
@@ -341,14 +324,14 @@ async def upload(files: list[UploadFile] = File(...), kb_id: int | None = None,
         db.update_document(doc_id, size=size, content_hash=content_hash)
         saved_ids.append(doc_id)
     if saved_ids:
-        # 整批交给一个后台任务：文档逐个处理，全库双链只在最后重建一次。
-        # 旧实现 N 个文件 = N 个任务 = N 次全库 link_notes，批量导入时是 O(N²) 开销。
+
+
         background.add_task(_run_batch_pipeline, saved_ids)
     return {"ok": True, "doc_ids": saved_ids, "skipped": skipped, "rejected": rejected}
 
 
 async def _run_pipeline(doc_id: int):
-    """单文档管线（重解析入口）：文档级后处理一次，随后全库双链重建一次。"""
+
     async with _pipeline_lock:
         await _process_one(doc_id)
         kb_id = (db.get_document(doc_id) or {}).get("kb_id")
@@ -361,7 +344,7 @@ async def _process_one(doc_id: int):
 
 
 async def _run_batch_pipeline(doc_ids: list[int]):
-    """批量上传：串行处理每个文档，最后只对涉及的知识库各做一次全库双链重建。"""
+
     async with _pipeline_lock:
         kb_ids = set()
         for doc_id in doc_ids:
@@ -371,18 +354,14 @@ async def _run_batch_pipeline(doc_ids: list[int]):
             try:
                 await _process_one(doc_id)
             except Exception as e:
-                # 单个文档失败不能拖累同批其它文件
+
                 print(f"[pipeline] 文档#{doc_id} 处理失败（已忽略）：{e}")
         for kb_id in kb_ids:
             await _finalize_kb_notes(kb_id)
 
 
 async def _run_folder_pipeline(kb_id: int, doc_ids: list[int]):
-    """文件夹扫描后处理：逐个解析新增/变更文档，最后统一重建双链。
 
-    即使 doc_ids 为空也要跑（扫描可能只是移除了文件），否则删除文档后
-    指向它们的双链边会残留。
-    """
     async with _pipeline_lock:
         for doc_id in doc_ids:
             try:
@@ -393,7 +372,7 @@ async def _run_folder_pipeline(kb_id: int, doc_ids: list[int]):
 
 
 async def _finalize_kb_notes(kb_id):
-    """全库双链重建；只保留一次调用点，避免批量上传时反复全表扫描。"""
+
     try:
         if db.note_link_stats(kb_id)["notes"]:
             edges = notes.link_notes(kb_id)
@@ -404,12 +383,7 @@ async def _finalize_kb_notes(kb_id):
 
 
 async def _post_graph_tasks(doc_id: int, *, kb_finalize: bool = True):
-    """图谱构建后处理：实体消解合并 + 实体描述生成 +（可选）图谱补全。
 
-    kb_finalize=True 时追加全库笔记双链重建；批量上传路径传 False，
-    由 _run_batch_pipeline 在整批结束后统一调用 _finalize_kb_notes。
-    失败不影响主流程。
-    """
     try:
         merged = await graph.detect_aliases_for_doc(doc_id)
         if merged:
@@ -446,11 +420,7 @@ def del_doc(doc_id: int):
 
 @app.post("/api/documents/{doc_id}/reprocess")
 async def reprocess_doc(doc_id: int, background: BackgroundTasks):
-    """清空分块与图谱关系后重新解析。
 
-    典型用途：扫描件 PDF 初次上传时未启用 OCR 导致解析失败，开启 OCR 后重跑，
-    无需删除重传（原始文件仍在 uploads 下）。
-    """
     doc = db.get_document(doc_id)
     if not doc:
         raise HTTPException(404, "文档不存在")
@@ -481,13 +451,13 @@ async def _run_graph_build(doc_id: int):
         try:
             count = await graph.build_graph_for_doc(doc_id, force=True)
             await _post_graph_tasks(doc_id)
-            # error 必须清空：否则上一次构建失败的错误提示会一直挂在已成功的文档上
+
             db.update_document(doc_id, status="done", stage="", error="", triple_count=count)
         except Exception as e:
             db.update_document(doc_id, status="done", error=f"图谱构建失败：{e}")
 
 
-# ---------------- 知识图谱 ----------------
+
 
 @app.get("/api/graph")
 def get_graph(limit: int = 300, q: str = "", kb_id: int | None = None):
@@ -496,7 +466,7 @@ def get_graph(limit: int = 300, q: str = "", kb_id: int | None = None):
 
 @app.get("/api/graph/stats")
 def graph_stats_api(kb_id: int | None = None):
-    """图谱规模 + 笔记双链规模（前端用于展示「知识连接度」）。"""
+
     out = db.graph_stats(kb_id)
     out.update(db.note_link_stats(kb_id))
     return out
@@ -504,10 +474,7 @@ def graph_stats_api(kb_id: int | None = None):
 
 @app.get("/api/graph/read")
 async def graph_read_api(q: str = "", kb_id: int | None = None, hops: int = 2):
-    """图谱解读：把子图渲染成自然语言（实体档案/关系路径/概念社群）。
 
-    不生成回答，供图谱页展示与调试「AI 看到的图长什么样」。
-    """
     from . import graph_context
     try:
         g = await graph_context.read_graph(q.strip(), kb_id=kb_id, hops=max(1, min(hops, 3)))
@@ -523,11 +490,11 @@ async def graph_read_api(q: str = "", kb_id: int | None = None, hops: int = 2):
     }
 
 
-# ---------------- Obsidian 笔记与双链 ----------------
+
 
 @app.get("/api/notes")
 def list_notes(kb_id: int | None = None):
-    """笔记列表（按入链数降序）+ 双链统计 + 未解析链接（知识缺口）。"""
+
     return {
         "notes": db.notes_in_kb(kb_id),
         "stats": db.note_link_stats(kb_id),
@@ -537,7 +504,7 @@ def list_notes(kb_id: int | None = None):
 
 @app.get("/api/notes/{doc_id}/backlinks")
 def note_backlinks_api(doc_id: int):
-    """单篇笔记的反链接 / 出链 / 标签 / 别名。"""
+
     meta = db.get_note_meta(doc_id)
     if not meta:
         raise HTTPException(404, "文档不存在")
@@ -556,13 +523,7 @@ class RelinkIn(BaseModel):
 
 @app.post("/api/notes/relink")
 def relink_notes(body: RelinkIn):
-    """重建双链：补解析存量笔记 + 解析未绑定链接 + 刷新图谱边。
 
-    典型场景：
-      1. 先传了 A（链接 B），后传 B，需要重跑一次才能把 A→B 接上；
-      2. 本次升级前上传的 .md 没有双链信息，点一次即可补齐（不需要重新向量化）。
-    上传流程已自动触发，这里提供手动入口便于批量导入后在界面上立即刷新。
-    """
     backfilled = notes.backfill_notes(body.kb_id)
     resolved = db.resolve_note_links(body.kb_id)
     edges = notes.link_notes(body.kb_id)
@@ -578,22 +539,22 @@ def entity_api(entity_id: int, kb_id: int | None = None):
     return d
 
 
-# ---------------- 聊天 ----------------
+
 
 class ChatIn(BaseModel):
     chat_id: int | None = None
-    # 长度上限：超大 payload 会直接打爆 LLM 上下文并放大内存占用，
-    # 正常问答远用不到 8000 字，超限直接 422 拒绝
+
+
     query: str = Field(..., min_length=1, max_length=8000)
-    mode: str | None = None   # 临时覆盖检索模式 vector/graph/graph_read/hybrid/insights
-    kb_id: int | None = None  # 本次问答限定的知识库
-    web: bool | None = False  # 本次问答是否启用免费联网搜索
-    # 本次问答的思考深度覆盖（off/minimal/low/medium/high）；留空沿用设置默认
+    mode: str | None = None
+    kb_id: int | None = None
+    web: bool | None = False
+
     reasoning: str | None = None
 
 
 def _prepare_chat_sync(body: ChatIn):
-    """聊天前置的同步 DB 操作（含建会话与写用户消息两次事务），整体放入线程池。"""
+
     query = body.query.strip()
     kb_id = body.kb_id
     if body.chat_id:
@@ -621,8 +582,8 @@ async def chat(body: ChatIn):
         raise HTTPException(400, "问题不能为空")
     kb_id, history = await asyncio.to_thread(_prepare_chat_sync, body)
 
-    # 生成与 SSE 连接解耦：produce 是独立任务，客户端切页 / 断开连接只会结束
-    # 响应生成器 gen()，不会取消生成。完整回答照常写库，前端切回来即可恢复。
+
+
     queue: asyncio.Queue = asyncio.Queue()
     _DONE = object()
 
@@ -643,7 +604,7 @@ async def chat(body: ChatIn):
         except Exception as e:
             await queue.put({"event": "error", "data": {"message": str(e)[:300]}})
         finally:
-            # 无论客户端是否还连着，这一轮结果都要落库
+
             try:
                 text = "".join(answer_parts)
                 if text.strip():
@@ -664,8 +625,8 @@ async def chat(body: ChatIn):
     task.add_done_callback(_BACKGROUND_TASKS.discard)
 
     async def gen():
-        # 会话 id 必须在流开始时立即下发：问答消息已落库，前端切换页面 / 刷新后
-        # 要靠它恢复记录。只放在 end 事件里，连接一旦中断就再也找不到这轮对话。
+
+
         yield f"event: chat\ndata: {json.dumps({'chat_id': body.chat_id, 'kb_id': kb_id}, ensure_ascii=False)}\n\n"
         while True:
             ev = await queue.get()
@@ -673,8 +634,8 @@ async def chat(body: ChatIn):
                 break
             yield f"event: {ev['event']}\ndata: {json.dumps(ev['data'], ensure_ascii=False)}\n\n"
 
-    # 会话 id 同时放进响应头：fetch 一返回前端就能持久化，
-    # 比等第一个 SSE 分块更可靠（刚发送就切走也不会丢会话归属）。
+
+
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
                                       "X-Chat-Id": str(body.chat_id)})
@@ -687,15 +648,12 @@ def chats():
 
 class FeedbackIn(BaseModel):
     message_id: int
-    vote: int          # 1 赞 / -1 踩
+    vote: int
 
 
 @app.post("/api/feedback")
 async def feedback(body: FeedbackIn):
-    """回答反馈：把赞/踩记录到该回答引用的每个 chunk，供检索加权学习。
 
-    整段同步 DB 操作放进线程池；写入合并成一次事务，避免每个引用一次 commit。
-    """
     def _sync():
         msg = db.get_message(body.message_id)
         if not msg or msg["role"] != "assistant":
@@ -724,10 +682,10 @@ def del_chat(chat_id: int):
     return {"ok": True}
 
 
-# ---------------- 检索调试 ----------------
+
 
 class RetrieveIn(BaseModel):
-    query: str = Field(..., min_length=1, max_length=8000)  # 同 ChatIn：防超大 payload
+    query: str = Field(..., min_length=1, max_length=8000)
     mode: str | None = None
     kb_id: int | None = None
     web: bool = False
@@ -764,7 +722,7 @@ async def retrieve_preview(body: RetrieveIn):
 
 
 def _doc_name(doc_id: int) -> str:
-    # 图谱洞察产生的分块没有 doc_id，展示成「文档#None」会让人困惑
+
     if not doc_id:
         return "图谱洞察"
     d = db.get_document(doc_id)

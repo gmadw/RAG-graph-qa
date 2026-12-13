@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Mock OpenAI 兼容模型服务（用于无 API Key 的本地体验与端到端测试）。
 
-提供：
-  POST /v1/chat/completions   （支持 stream SSE；能识别图谱抽取/实体链接/普通问答三类请求）
-  POST /v1/embeddings         （词袋 hash 向量，相似文本向量相近）
-  POST /v1/rerank             （词重叠启发式打分）
-
-用法：python3 mock_server.py [--port 9999]
-然后在系统「设置」页选「自定义」，Base URL 填 http://localhost:9999/v1 即可。
-"""
 import argparse
 import hashlib
 import json
@@ -28,7 +19,7 @@ CN_WORD = re.compile(r"[\u4e00-\u9fa5]{2,6}|[A-Za-z][A-Za-z0-9_-]{2,20}")
 
 def tokenize(text: str):
     toks = set(CN_WORD.findall(text))
-    # 中文再加单字 bigram，增强相似度判断
+
     cn = re.findall(r"[\u4e00-\u9fa5]", text)
     for a, b in zip(cn, cn[1:]):
         toks.add(a + b)
@@ -48,7 +39,7 @@ def embed_one(text: str):
 STOPWORDS = set("的了是在于与和并由其该此为并将把被从对")
 
 def _clean_words(text: str):
-    """按标点与常见虚词切分出名词性短语，模拟 LLM 抽出的实体。"""
+
     parts = re.split(r"[，。；、！？（）「」《》\s的了是在于与和并由该此为并将把被从对]", text)
     words = []
     for p in parts:
@@ -64,7 +55,7 @@ def _clean_words(text: str):
 
 
 def extract_triples_mock(text: str):
-    """规则式伪抽取：全词表跳跃配对生成三元组（仅用于无 Key 演示与测试）。"""
+
     words = _clean_words(text)
     pairs = list(zip(words[::2], words[1::2])) + list(zip(words[1::2], words[2::2]))
     triples = []
@@ -83,10 +74,10 @@ def fake_answer(messages):
         if m["role"] == "user":
             user = m["content"]
             break
-    # 从参考资料里摘取相关句子
+
     m = re.search(r"【参考资料】\n(.+?)\n\n【用户问题】", user, re.S)
     ctx = m.group(1) if m else ""
-    # 参考资料末尾可能附带「知识图谱三元组」小节，伪回答只摘原文分块
+
     ctx = ctx.split("【知识图谱三元组")[0]
     sents = re.split(r"(?<=[。！？\n])", ctx)
     sents = [s.strip().lstrip("[]0123456789 ").strip() for s in sents if len(s.strip()) > 15][:3]
@@ -105,7 +96,7 @@ def fake_answer(messages):
 
 @app.get("/v1/models")
 async def list_models():
-    """模型列表：让「探测模型」在没有真实 Key 时也能演示（含原生上下文窗口字段）。"""
+
     return {
         "object": "list",
         "data": [
@@ -129,25 +120,25 @@ async def chat_completions(request: Request):
             user = m["content"]
             break
 
-    # 注意：不能只用「三元组」「关键实体」这类词判断请求类型——问答请求的参考资料里
-    # 本身就会出现「知识图谱三元组」「关键实体」等字样，会被误判成抽取/实体链接请求，
-    # 导致用户提问却收到一段 JSON。这里改用各 prompt 独有的模板标记来区分。
+
+
+
     if "待抽取文本：" in user or "知识图谱信息抽取" in user:
         text = user.split("待抽取文本：", 1)[-1]
         content = json.dumps(extract_triples_mock(text), ensure_ascii=False)
     elif "用于知识图谱检索的关键实体或关键词" in user:
         text = user.split("用户问题：", 1)[-1]
-        # 按常见虚词/标点切分后取短语，更接近真实 LLM 的实体链接效果
+
         parts = [p.strip() for p in re.split(r"[的了吗呢吧，。；、！？\s]", text) if len(p.strip()) >= 2]
         words = list(dict.fromkeys(parts or CN_WORD.findall(text)))[:5] or [text.strip()[:6]]
         content = json.dumps(words, ensure_ascii=False)
     elif "你是查询改写助手" in user:
-        # 多轮指代消解：原样返回当前问题，避免把伪回答当成改写结果去做检索
+
         text = user.split("【当前问题】", 1)[-1].split("改写后的问题：", 1)[0].strip()
         content = text or user.strip()[:100]
     elif ("你是实体消解专家" in user or "你是知识图谱构建助手" in user
           or "你是知识图谱补全专家" in user):
-        # 别名消解 / 实体描述 / 图谱补全：Mock 不产出，返回空数组让流程正常跳过
+
         content = "[]"
     else:
         content = fake_answer(messages)
@@ -172,7 +163,7 @@ async def chat_completions(request: Request):
             }
             yield f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
             await asyncio.sleep(0.02)
-        # 末尾补一个仅含 usage 的分块（OpenAI include_usage 风格），供用量统计走「精确值」路径
+
         pt, ct = max(1, len(user) // 2), max(1, len(content) // 2)
         data = {
             "id": "chatcmpl-mock", "object": "chat.completion.chunk", "created": int(time.time()),

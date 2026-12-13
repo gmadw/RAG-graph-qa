@@ -21,3 +21,5 @@ startup.R
 bridge.R
 Rprof.out*
 *.rds
+state.json
+report.*

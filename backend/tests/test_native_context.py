@@ -1,11 +1,4 @@
-"""回归：模型探测（原生上下文参数）+ 思考深度手动调节。
 
-背景：接到 1M 上下文窗口的 API 时，旧实现的三个硬编码把能力全废掉了——
-  1. 模型名只能手填，写错一个字就是 404；
-  2. 生成上限永远按 4096 算，参考资料永远只给 6000 字；
-  3. 推理模型无法调节思考强度，只能靠「调大 token」硬扛。
-本文件锁住三类契约：能力归一化、按原生窗口推导、思考参数按服务商翻译。
-"""
 import asyncio
 import json
 from contextlib import asynccontextmanager
@@ -13,7 +6,7 @@ from contextlib import asynccontextmanager
 from app import providers, rag
 
 
-# ---------- 能力归一化：各家 /models 字段口径 ----------
+
 
 def test_normalize_openrouter_style():
     m = providers.normalize_model_entry({
@@ -36,7 +29,7 @@ def test_normalize_vllm_and_lmstudio_style():
 
 
 def test_normalize_falls_back_to_hint_and_marks_it():
-    """接口不给窗口时只对明确型号推测；同族不同版本不能统一猜成 128K。"""
+
     m = providers.normalize_model_entry({"id": "gemini-2.5-pro"})
     assert m["context_length"] == 1000000
     assert m["context_source"] == "hint"
@@ -82,10 +75,10 @@ def test_normalize_rejects_empty_and_string_entries():
     assert providers.normalize_model_entry("plain-id")["id"] == "plain-id"
 
 
-# ---------- 生成长度：按原生窗口推导 ----------
+
 
 def test_max_tokens_auto_derives_from_context_window():
-    # 1M 窗口：不再被 4096 卡住，但也不会把整个窗口都当输出
+
     big = providers._default_max_tokens({"extra": {"max_tokens": 0, "max_tokens_auto": True,
                                                    "context_length": 1000000}})
     assert big == 65536
@@ -101,13 +94,13 @@ def test_max_tokens_auto_prefers_native_output_limit():
 
 
 def test_manual_zero_still_means_omit_field():
-    """0 = 不传字段（服务端决定）是既有约定，加了自动模式后不能被改写。"""
+
     assert providers._default_max_tokens({"extra": {"max_tokens": 0}}) == 0
     assert providers._default_max_tokens({"extra": {"max_tokens_auto": False,
                                                     "context_length": 1000000}}) == 4096
 
 
-# ---------- 参考资料预算与检索规模 ----------
+
 
 def test_context_budget_scales_with_native_window():
     assert providers.context_budget_chars({"llm": {"context_length": 0}}) == 6000
@@ -126,7 +119,7 @@ def test_effective_top_k_scales_but_keeps_small_models():
     assert rag._effective_top_k(39, 1000000) == 40, "上限 40 条"
 
 
-# ---------- 思考深度 ----------
+
 
 def _conf(model, base_url="https://api.example.com/v1", **extra):
     return {"model": model, "base_url": base_url, "api_key": "", "extra": extra}
@@ -135,9 +128,9 @@ def _conf(model, base_url="https://api.example.com/v1", **extra):
 def test_reasoning_param_families():
     assert providers.reasoning_params(_conf("gpt-5"), "high") == {"reasoning_effort": "high"}
     assert providers.reasoning_params(_conf("gpt-5"), "off") == {"reasoning_effort": "minimal"}
-    # o1 不认 minimal，降级成 low
+
     assert providers.reasoning_params(_conf("o3-mini"), "minimal") == {"reasoning_effort": "low"}
-    # o 系列没有「关闭思考」的开关：宁可不发，也不要发一个会 400 的值
+
     assert providers.reasoning_params(_conf("o3-mini"), "off") == {}
     assert providers.reasoning_params(
         _conf("any", "https://openrouter.ai/api/v1"), "medium") == {
@@ -154,10 +147,10 @@ def test_reasoning_param_families():
 
 
 def test_reasoning_disabled_by_default_and_overridable():
-    # 默认「不干预」：换成陌生服务商也绝不发未知字段
+
     assert providers.reasoning_params(_conf("some-model"), "") == {}
     assert providers.reasoning_params(_conf("some-model"), "high") == {}
-    # 显式指定口径时不看模型名
+
     assert providers.reasoning_params(
         _conf("some-model", reasoning_protocol="effort"), "high") == {
             "reasoning_effort": "high"}
@@ -165,7 +158,7 @@ def test_reasoning_disabled_by_default_and_overridable():
         _conf("some-model", reasoning_protocol="none"), "high") == {}
 
 
-# ---------- 请求体：原生参数命名 ----------
+
 
 class _Resp:
     def __init__(self, payload=None, status=200):
@@ -209,7 +202,7 @@ def test_gpt5_uses_max_completion_tokens_and_no_temperature(monkeypatch):
 
 
 def test_reasoning_off_for_structured_extraction():
-    """llm_json 是结构化抽取：必须显式关掉思考，否则预算被思考链吃掉。"""
+
     captured = {}
 
     async def fake_chat(messages, **kw):
@@ -226,7 +219,7 @@ def test_reasoning_off_for_structured_extraction():
 
 
 def test_400_with_reasoning_params_retries_without_them(monkeypatch):
-    """服务商不认思考参数时应自动去掉重试，而不是把整轮问答打成失败。"""
+
     client = _Client([_Resp({"error": "unknown field reasoning_effort"}, status=400),
                       _Resp(_answer("重试成功"))])
     monkeypatch.setattr(providers, "shared_http_client", lambda: client)
@@ -239,7 +232,7 @@ def test_400_with_reasoning_params_retries_without_them(monkeypatch):
     assert "reasoning_effort" not in client.calls[1]
 
 
-# ---------- 探测接口 ----------
+
 
 def test_list_models_parses_and_dedupes(monkeypatch):
     body = {"data": [
@@ -276,11 +269,11 @@ def test_list_models_reports_http_error(monkeypatch):
         asyncio.run(providers.list_models("llm"))
     except providers.ProviderError as e:
         assert "401" in str(e)
-    else:  # pragma: no cover
+    else:
         raise AssertionError("鉴权失败必须抛出可读错误")
 
 
-# ---------- SSE：思考参数被拒时也要保住正文 ----------
+
 
 class _FakeStreamResp:
     def __init__(self, lines, status=200):

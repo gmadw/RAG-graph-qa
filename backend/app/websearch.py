@@ -1,15 +1,4 @@
-"""免费联网搜索与网页抓取（无需 API Key）。
 
-- Web Search：中文问题优先 360 搜索（对中文关键词命中更稳），
-  Bing RSS / DuckDuckGo HTML 作为兜底；自动识别并丢弃「只匹配首词」的退化结果。
-- Web Fetch：直接抓取网页并抽取正文，支持 HTML / 纯文本 / PDF。
-
-安全约束（服务可能被 --host 0.0.0.0 暴露到局域网）：
-- 只允许 http/https、标准端口 80/443；
-- 拒绝回环、内网、链路本地、保留地址（含 DNS 解析结果）；
-- 手动跟随重定向并逐跳校验，最多 3 次；
-- 限制响应体大小与超时，避免被大文件拖死。
-"""
 import asyncio
 import html as html_lib
 import ipaddress
@@ -45,16 +34,16 @@ _ALLOWED_TYPES = (
 
 
 class WebError(Exception):
-    """联网搜索 / 抓取失败（对调用方是可降级的错误）。"""
+    pass
 
 
-# ---------------- URL 与网络校验 ----------------
+
 
 
 def _url_ok(url: str) -> bool:
     try:
         p = urlparse(url)
-        port = p.port  # 非法端口（如 :abc）会在这里抛 ValueError
+        port = p.port
     except Exception:
         return False
     if p.scheme not in ("http", "https"):
@@ -79,7 +68,7 @@ def _host_public_sync(host: str) -> bool:
             addr = ipaddress.ip_address(ip)
         except ValueError:
             return False
-        if not addr.is_global:  # 回环/内网/链路本地/保留/CGNAT 全部拒绝
+        if not addr.is_global:
             return False
     return True
 
@@ -96,14 +85,14 @@ def _content_allowed(ctype: str, url: str) -> bool:
     ctype = (ctype or "").lower()
     if any(ctype.startswith(t) for t in _ALLOWED_TYPES):
         return True
-    # 有些站点把 PDF 标成 octet-stream
+
     if ctype.startswith("application/octet-stream") and urlparse(url).path.lower().endswith(".pdf"):
         return True
     return False
 
 
 async def _fetch_raw(url: str, timeout: float = None) -> tuple:
-    """抓取 URL，返回 (字节, content-type, 最终 URL)；逐跳校验重定向目标。"""
+
     current = url
     timeout = timeout or 12.0
     async with httpx.AsyncClient(
@@ -136,9 +125,9 @@ async def _fetch_raw(url: str, timeout: float = None) -> tuple:
                     async for chunk in r.aiter_bytes():
                         buf.extend(chunk)
                         if len(buf) > limit:
-                            if is_pdf:  # PDF 截断后无法解析，直接放弃
+                            if is_pdf:
                                 raise WebError("PDF 文件过大（超过 8MB）")
-                            del buf[limit:]  # HTML 只取前 2MB，仍能抽取正文
+                            del buf[limit:]
                             break
                     return bytes(buf), ctype, current
             except httpx.HTTPError as e:
@@ -158,7 +147,7 @@ def _decode(raw: bytes, content_type: str) -> str:
     return raw.decode("utf-8", errors="ignore")
 
 
-# ---------------- HTML 正文抽取 ----------------
+
 
 
 class _TextExtractor(HTMLParser):
@@ -237,12 +226,12 @@ def _clean(text: str, limit: int = 600) -> str:
     return text[:limit]
 
 
-# ---------------- Web Search ----------------
+
 
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
-# 词典/百科类站点：Bing 只匹配首个词时，返回的几乎都是这类单字/单词词条
+
 _DICT_HOSTS = (
     "baike.baidu.com", "zdic.net", "hgcha.com", "hanzipi.com",
     "hanyuguoxue.com", "cidian", "zidian", "dict.",
@@ -254,7 +243,7 @@ def _cjk_count(text: str) -> int:
 
 
 def _best_overlap(title: str, query: str) -> int:
-    """标题与查询的最长公共子串长度（忽略空白），用于识别「只搜了首词」的退化结果。"""
+
     q = re.sub(r"\s+", "", query or "")[:60]
     t = re.sub(r"\s+", "", title or "")
     if not q or not t:
@@ -270,14 +259,7 @@ def _best_overlap(title: str, query: str) -> int:
 
 
 def _looks_degenerate(query: str, results: list) -> bool:
-    """识别搜索引擎「只匹配首个词」的退化结果。
 
-    Bing 的 RSS/HTML 接口对较长的中文问句会退化成只检索第一个词：例如搜
-    「这篇文章是仿写哪篇文章」返回「这（汉语文字）_百度百科」，搜「人工智能
-    最新进展」返回「人工（汉语词汇）_百度百科」。这类结果同时满足：
-    标题与问题的最长公共片段 ≤2 字，且多数来自词典/百科站点。
-    判定为无效后换下一个引擎，避免把词典页塞进回答上下文。
-    """
     if _cjk_count(query) < 4 or not results:
         return False
     if max(_best_overlap(r.get("title") or "", query) for r in results) > 2:
@@ -291,7 +273,7 @@ def _looks_degenerate(query: str, results: list) -> bool:
 
 
 async def _so_search(query: str, limit: int) -> list:
-    """360 搜索：中文关键词命中率明显好于 Bing 的免费接口，作为中文主力引擎。"""
+
     url = "https://www.so.com/s?q=" + quote_plus(query)
     raw, ctype, _ = await _fetch_raw(url, timeout=10.0)
     text = _decode(raw, ctype)
@@ -303,7 +285,7 @@ async def _so_search(query: str, limit: int) -> list:
         title = _clean(m.group(2), 200)
         if not title:
             continue
-        # 360 的链接是跳转地址，data-mdurl 才是网页真实地址（引用与抓取都用它）
+
         mu = re.search(r'data-mdurl="([^"]+)"', block)
         link = html_lib.unescape(mu.group(1)) if mu else html_lib.unescape(m.group(1))
         if not _url_ok(link) or link in seen:
@@ -423,11 +405,7 @@ async def _ddg_search(query: str, limit: int) -> list:
 
 
 async def search(query: str, limit: int = 5) -> list:
-    """免费 Web Search：中文优先 360，Bing RSS / DuckDuckGo 兜底。
 
-    每个引擎的结果都会做一次相关性校验：标题与查询几乎没有公共内容
-    （典型是 Bing 只搜了首个词返回词典页）时视为无效，继续换下一个引擎。
-    """
     query = (query or "").strip()
     if not query:
         return []
@@ -450,7 +428,7 @@ async def search(query: str, limit: int = 5) -> list:
     raise WebError("；".join(errors) or "没有找到搜索结果")
 
 
-# ---------------- Web Fetch ----------------
+
 
 
 def _pdf_text(raw: bytes, max_chars: int) -> str:
@@ -469,7 +447,7 @@ def _pdf_text(raw: bytes, max_chars: int) -> str:
 
 
 async def fetch_page(url: str, max_chars: int = 1500) -> dict:
-    """抓取网页并抽取正文；PDF 用 pypdf 解析。"""
+
     raw, ctype, final_url = await _fetch_raw(url)
     low = (ctype or "").lower()
     if low.startswith("application/pdf") or (
@@ -494,7 +472,7 @@ async def fetch_page(url: str, max_chars: int = 1500) -> dict:
 
 async def search_and_fetch(query: str, limit: int = 5, pages: int = 3,
                            max_chars: int = 1500) -> dict:
-    """搜索 + 并发抓取前 `pages` 个网页，返回可直接拼接进 RAG 上下文的 chunk。"""
+
     results = await search(query, limit=limit)
     if not results:
         return {"chunks": [], "results": [], "error": ""}
@@ -521,11 +499,11 @@ async def search_and_fetch(query: str, limit: int = 5, pages: int = 3,
         page = fetched.get(item["url"])
         title = (page or {}).get("title") or item["title"]
         page_text = ((page or {}).get("text") or "").strip()
-        # JS 渲染站点抓不到正文时，搜索摘要往往比几行导航文字更有用
+
         text = page_text if len(page_text) >= 40 else (item["snippet"] or page_text)
         if not title and not text:
             continue
-        # 抓取成功后用最终地址（搜索结果的跳转链接会被替换成真实网页地址）
+
         link = (page or {}).get("url") or item["url"]
         chunks.append({
             "chunk_id": None,

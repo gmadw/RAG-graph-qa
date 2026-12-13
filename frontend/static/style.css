@@ -1,10 +1,4 @@
-/* ============================================================
-   设计系统（暗色 · 精修版）
-   层次：画布 --bg → 面板 --panel → 抬升 --panel-2 → 悬停 --hover
-   注意：--bg/--panel/--panel-2/--border/--text/--muted/--accent/
-        --accent-dim/--green/--red/--yellow/--radius/--font/--mono
-        这些变量名被 app.js 的内联样式引用，不可改名。
-   ============================================================ */
+
 :root {
   color-scheme: dark;
   --bg: #0b0e14;
@@ -31,7 +25,7 @@
   --shadow-1: 0 1px 2px rgba(0, 0, 0, .35), 0 2px 10px rgba(0, 0, 0, .22);
   --shadow-2: 0 6px 16px rgba(0, 0, 0, .42), 0 16px 44px rgba(0, 0, 0, .34);
   --ring: 0 0 0 3px rgba(79, 140, 255, .25);
-  --ease: cubic-bezier(.16, 1, .3, 1);   /* 统一动效曲线：快出缓停，不弹跳 */
+  --ease: cubic-bezier(.16, 1, .3, 1);
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", "Cascadia Code", Consolas, monospace;
 }
@@ -48,7 +42,7 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* ---- 浏览器原生面：选区 / 滚动条 / 焦点 / 链接 ---- */
+
 ::selection { background: rgba(79, 140, 255, .34); color: #fff; }
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb {
@@ -63,7 +57,7 @@ body {
 a { color: var(--accent-text); text-underline-offset: 3px; }
 a:hover { color: var(--accent-hover); }
 
-/* ============ 布局 ============ */
+
 #app { display: flex; height: 100vh; }
 .sidebar {
   width: 232px; min-width: 232px;
@@ -167,7 +161,7 @@ a:hover { color: var(--accent-hover); }
 .header-select { width: auto; padding: 4.5px 26px 4.5px 9px; font-size: 12.5px; }
 .view-body { flex: 1; overflow-y: auto; padding: 20px 24px 28px; }
 
-/* ============ 通用控件 ============ */
+
 button {
   font-family: var(--font); font-size: 13px; font-weight: 500;
   background: var(--panel-2); color: var(--text-2);
@@ -213,7 +207,7 @@ select {
   cursor: pointer;
 }
 
-/* 状态徽章：色点 + 语义色 */
+
 .badge {
   display: inline-flex; align-items: center; gap: 6px;
   padding: 2px 9px; border-radius: 999px;
@@ -233,7 +227,7 @@ select {
   color: var(--text-2); margin: 2px 2px 2px 0; line-height: 1.7;
 }
 
-/* 空态 */
+
 .empty { text-align: center; color: var(--muted); padding: 60px 0; }
 .empty .eicon {
   width: 56px; height: 56px; margin: 0 auto 16px; border-radius: 16px;
@@ -248,7 +242,7 @@ select {
 .empty .ehint { font-size: 12.5px; line-height: 1.7; }
 .empty .ehint b { color: var(--accent-text); font-weight: 550; }
 
-/* ============ 聊天 ============ */
+
 #view-chat { background: var(--bg); }
 .chat-toolbar {
   padding: 9px 20px; border-bottom: 1px solid var(--border);
@@ -258,7 +252,7 @@ select {
 .tb-group { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .tb-group > label { font-size: 12px; color: var(--muted); white-space: nowrap; }
 .tb-group select { width: auto; max-width: 220px; padding: 4.5px 26px 4.5px 9px; font-size: 12.5px; }
-/* 状态文本始终靠右：单行放得下时收尾，换行时也右对齐成独立状态行 */
+
 #kb-status {
   color: var(--muted); font-size: 12px; text-align: right;
   max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -286,7 +280,7 @@ select {
   font-size: 10.5px; color: var(--muted); opacity: .8;
   font-variant-numeric: tabular-nums; letter-spacing: 0; cursor: help;
 }
-/* 复制正文按钮：平时低调占位，悬停气泡时显现 */
+
 .msg .copy-btn {
   display: inline-flex; align-items: center; justify-content: center;
   width: 20px; height: 20px; padding: 0; border-radius: 5px;
@@ -398,7 +392,7 @@ sup.cite {
 }
 sup.cite:hover { background: var(--accent); color: #fff; }
 
-/* 引用与检索来源 */
+
 .refs-panel {
   margin-top: 10px; border: 1px solid var(--border); border-radius: var(--radius);
   background: rgba(16, 20, 28, .6);
@@ -409,8 +403,7 @@ sup.cite:hover { background: var(--accent); color: #fff; }
 .refs-panel .rp-line { margin-bottom: 6px; }
 .refs-panel .rp-line b { color: var(--accent-text); font-weight: 550; }
 .refs-panel .ref-item { margin: 8px 0; display: flex; gap: 8px; border-radius: 6px; }
-/* 内层 flex 子项必须允许收缩：否则长引用文本（如无空格长串）会把行撑到
-   远超气泡宽度，整个消息区出现横向滚动条 */
+
 .refs-panel .ref-item > div { min-width: 0; overflow-wrap: anywhere; }
 .refs-panel .ref-n {
   background: var(--accent-dim); color: var(--accent-text); border-radius: 5px;
@@ -439,7 +432,7 @@ sup.cite:hover { background: var(--accent); color: #fff; }
 }
 .refs-panel .triples { margin-top: 6px; }
 
-/* 输入区 */
+
 .chat-input-area {
   border-top: 1px solid var(--border); background: var(--panel); padding: 13px 24px 15px;
 }
@@ -454,10 +447,10 @@ sup.cite:hover { background: var(--accent); color: #fff; }
 .chat-input-box textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(79, 140, 255, .16); }
 .chat-input-box .primary { height: 46px; padding: 0 24px; border-radius: var(--radius); font-size: 14px; }
 
-/* 打字等待：静态提示，流式首包到达后即被内容替换 */
+
 .pending-note { color: var(--muted); font-size: 13px; }
 
-/* 模型速率与 token 用量（回答气泡下方的小字行） */
+
 .usage-line {
   display: none; margin-top: 8px;
   font-size: 11.5px; color: var(--muted); line-height: 1.5;
@@ -466,7 +459,7 @@ sup.cite:hover { background: var(--accent); color: #fff; }
   align-self: stretch; cursor: default;
 }
 
-/* 建议问题（空态教学） */
+
 .sugs { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 18px; }
 .sug {
   font-size: 12.5px; color: var(--text-2); background: var(--panel);
@@ -475,7 +468,7 @@ sup.cite:hover { background: var(--accent); color: #fff; }
 }
 .sug:hover { border-color: rgba(79, 140, 255, .45); color: var(--accent-text); background: var(--accent-dim); }
 
-/* 回答评价 */
+
 .vote-bar { margin-top: 8px; display: flex; gap: 6px; align-items: center; }
 .vote-btn {
   display: inline-flex; align-items: center; gap: 5px;
@@ -487,7 +480,7 @@ sup.cite:hover { background: var(--accent); color: #fff; }
 .vote-btn svg { width: 12px; height: 12px; }
 .vote-done { font-size: 11.5px; color: var(--green); }
 
-/* ============ 文档库 ============ */
+
 .upload-zone {
   border: 1.5px dashed var(--border-strong); border-radius: var(--radius);
   background: rgba(23, 30, 41, .45);
@@ -505,13 +498,12 @@ sup.cite:hover { background: var(--accent); color: #fff; }
 }
 .upload-zone .uz-head svg { width: 20px; height: 20px; color: var(--accent-text); }
 .upload-zone b { color: var(--accent-text); font-weight: 550; }
-/* 说明段限制行宽：全宽居中的长段落行长过大，扫读困难 */
+
 .upload-zone .uz-desc { max-width: 680px; margin: 0 auto; }
 .upload-zone .uz-tip { font-size: 12px; color: var(--muted); margin-top: 2px; }
 
 table.docs { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; min-width: 680px; }
-/* 表格滚动容器：窄视口时整表在自身容器内横滚（「操作」列保持可达）。
-   保持原生的行分隔外观，不额外加边框/底色。 */
+
 .table-scroll { overflow-x: auto; }
 table.docs th, table.docs td {
   text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--border);
@@ -534,7 +526,7 @@ table.docs tbody tr:hover td { background: rgba(23, 30, 41, .5); }
 }
 td.actions, th.actions { white-space: nowrap; text-align: right !important; }
 
-/* 知识库标签栏 */
+
 .kb-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; flex-wrap: wrap; }
 .kb-tabs { display: flex; gap: 8px; flex-wrap: wrap; flex: 1; min-width: 0; }
 .kb-tab {
@@ -557,7 +549,7 @@ td.actions, th.actions { white-space: nowrap; text-align: right !important; }
 .kb-tab.active .c { background: rgba(79, 140, 255, .22); color: var(--accent-text); }
 .kb-actions { display: flex; gap: 6px; flex-shrink: 0; }
 
-/* ============ 知识图谱 ============ */
+
 #graph-container { flex: 1; min-height: 0; position: relative; }
 #graph-chart { width: 100%; height: 100%; }
 .graph-legend {
@@ -616,7 +608,7 @@ td.actions, th.actions { white-space: nowrap; text-align: right !important; }
   font-variant-numeric: tabular-nums; max-width: 46%;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-/* 笔记与双链：文档库行的笔记徽标 + 反链接浮层 */
+
 .note-badge {
   display: inline-block; margin-right: 6px; padding: 1px 7px;
   border-radius: 4px; font-size: 11px; color: var(--accent-text);
@@ -665,7 +657,7 @@ td.actions, th.actions { white-space: nowrap; text-align: right !important; }
 .entity-panel .rel:last-child { border-bottom: none; }
 .entity-panel .rel b { color: var(--accent-text); font-weight: 550; }
 
-/* ============ 设置 ============ */
+
 .settings-wrap { max-width: 880px; margin: 0 auto; }
 .card {
   background: var(--panel); border: 1px solid var(--border);
@@ -694,7 +686,7 @@ td.actions, th.actions { white-space: nowrap; text-align: right !important; }
 .field .row input { flex: 1; }
 .field .row select { flex: 1; min-width: 0; }
 .field .row button { flex-shrink: 0; }
-/* 探测结果的说明行（上下文窗口/来源），空时不占高 */
+
 .field .hint { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.6; }
 .field .hint:empty { display: none; }
 .field .hint b { color: var(--text-2); font-weight: 600; }
@@ -711,7 +703,7 @@ td.actions, th.actions { white-space: nowrap; text-align: right !important; }
 .preset-note:empty { display: none; }
 .preset-note a { color: var(--yellow); }
 
-/* 开关 */
+
 .switch { display: flex; align-items: center; gap: 9px; font-size: 13px; cursor: pointer; user-select: none; color: var(--text-2); }
 .switch input {
   appearance: none; -webkit-appearance: none;
@@ -724,7 +716,7 @@ td.actions, th.actions { white-space: nowrap; text-align: right !important; }
 .switch input::before {
   content: ""; position: absolute; width: 13px; height: 13px;
   border-radius: 50%; background: #8593a8; top: 2.5px; left: 2.5px;
-  /* 指示器位移走 transform（合成层），避免 left 触发逐帧布局 */
+
   transition: transform .18s var(--ease), background .18s ease;
 }
 .switch input:checked { background: var(--accent); border-color: var(--accent-down); }
@@ -739,7 +731,7 @@ textarea {
   resize: vertical; width: 100%; line-height: 1.7;
 }
 
-/* ============ Toast ============ */
+
 .toast {
   position: fixed; top: 18px; left: 50%; transform: translateX(-50%);
   background: rgba(23, 30, 41, .96); border: 1px solid var(--border-strong);
@@ -755,7 +747,7 @@ textarea {
   from { opacity: 0; transform: translateX(-50%) translateY(-10px); }
 }
 
-/* ============ 检索调试弹窗 ============ */
+
 .debug-modal {
   position: fixed; inset: 0; background: rgba(4, 6, 10, .66);
   backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px);
@@ -787,7 +779,7 @@ textarea {
 .debug-chunk .score { color: var(--accent-text); font-variant-numeric: tabular-nums; flex-shrink: 0; }
 .debug-empty { color: var(--muted); padding: 24px; text-align: center; }
 
-/* 卡片标题旁的「?」帮助按钮 */
+
 .help-btn {
   width: 20px; height: 20px; padding: 0; margin-left: auto;
   border-radius: 50%; flex-shrink: 0;
@@ -800,7 +792,7 @@ textarea {
   border-color: rgba(79, 140, 255, .55);
   color: var(--accent-text); background: var(--accent-dim);
 }
-/* 教程弹窗：复用 debug-modal 的遮罩与盒子，只补排版 */
+
 .help-box h3 button { margin-left: auto; align-self: center; }
 .help-box h4 {
   font-size: 13.5px; font-weight: 600; color: var(--accent-text);
@@ -824,7 +816,7 @@ textarea {
 }
 .help-box .help-example b { color: var(--text); font-weight: 550; }
 
-/* ============ 文件夹来源：新建知识库弹窗 ============ */
+
 .kb-box { width: 560px; }
 .kb-field { display: block; margin-bottom: 12px; }
 .kb-field > span:first-child {
@@ -877,7 +869,7 @@ textarea {
   font-size: 10.5px; color: var(--accent-text); vertical-align: 1px;
 }
 
-/* ============ 响应式 ============ */
+
 @media (max-width: 1100px) {
   #kb-status { display: none; }
 }
@@ -886,7 +878,7 @@ textarea {
   .field-grid { grid-template-columns: 1fr; }
   .view-header .sub { display: none; }
   .msg .bubble { max-width: calc(100% - 44px); }
-  /* 窄屏：右上统计挪到左下，避开左上工具行（右下是图例区） */
+
   .graph-stats {
     top: auto; bottom: 14px; left: 14px; right: auto;
     max-width: 60%;
