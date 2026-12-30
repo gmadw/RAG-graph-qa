@@ -7,6 +7,7 @@ import weakref
 import httpx
 
 from .config import get_settings
+from . import redaction
 
 TIMEOUT = httpx.Timeout(120.0, connect=15.0)
 
@@ -580,6 +581,12 @@ async def llm_chat(messages, stream=False, temperature=None, max_tokens=None, se
     extra = conf.get("extra") or {}
     level = extra.get("reasoning_level") if reasoning is None else reasoning
     rparams = reasoning_params(conf, level or "")
+    if redaction.enabled():
+        messages = [
+            {**m, "content": redaction.redact_text(str(m.get("content") or ""), "strict")}
+            if isinstance(m, dict) else m
+            for m in messages
+        ]
     payload = {
         "model": conf["model"],
         "messages": messages,

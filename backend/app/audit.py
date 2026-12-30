@@ -14,7 +14,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import db
+from . import db, redaction
 
 APP_VERSION = "1.0.0"
 POLICY_VERSION_DEFAULT = "2026-12-30"
@@ -85,7 +85,8 @@ def redact_params(params, max_len: int = 500, _depth: int = 0):
     if isinstance(params, (list, tuple)):
         return [redact_params(v, max_len, _depth + 1) for v in list(params)[:50]]
     if isinstance(params, str):
-        return params[:max_len]
+        val = params[:max_len]
+        return redaction.redact_text(val, "strict") if redaction.enabled() else val
     if isinstance(params, (int, float, bool)) or params is None:
         return params
     return str(params)[:max_len]
@@ -183,7 +184,7 @@ def audit_event(
         ),
         "app_version": str(app_version or APP_VERSION),
         "action": str(action)[:120],
-        "tool": str(tool)[:160],
+        "tool": str(tool or action)[:160],
         "resource_type": str(resource_type)[:80],
         "resource_id": str(resource_id) if resource_id is not None else "",
         "kb_id": kb_id,
@@ -193,7 +194,7 @@ def audit_event(
         "approval_id": approval_id,
         "approver_id": approver_id,
         "result": str(result)[:40],
-        "error": str(error)[:1000],
+        "error": redaction.redact_text(str(error)[:1000], "strict") if redaction.enabled() else str(error)[:1000],
         "trace_id": tid,
     }
     with db.write_lock:
@@ -240,6 +241,190 @@ def verify_chain(start_id: int = 1) -> dict:
         "ok": True, "checked": checked, "first_bad_id": None,
         "last_id": expected_id - 1, "last_hash": expected_prev,
     }
+
+
+# WP5 必记事件清单：current = 已实现功能必须覆盖；pending = 后续 WP5 子项（出域/审批）落地后纳管
+REQUIRED_EVENTS = {
+    "auth.login": "current", "auth.logout": "current", "auth.setup": "current",
+    "user.create": "current", "user.update": "current", "user.disable": "current",
+    "token.create": "current", "token.revoke": "current",
+    "kb.create": "current", "kb.update": "current", "kb.delete": "current",
+    "kb.acl.update": "current",
+    "doc.upload": "current", "doc.ingest": "current", "doc.delete": "current",
+    "doc.reprocess": "current", "doc.graph_rebuild": "current",
+    "doc.sensitivity.update": "current",
+    "settings.update": "current", "config.rollback": "current",
+    "prompt.draft": "current", "prompt.promote": "current",
+    "eval.run": "current", "eval.promote": "current",
+    "chat.ask": "current", "retrieve.preview": "current",
+    "rerank.failed": "current", "egress.denied": "pending",
+    "approval.request": "pending", "approval.decide": "pending", "approval.expire": "pending",
+    "audit.export": "current", "audit.archive": "current",
+    "job.failed": "current", "citation.replace": "current",
+    "citation.abstain": "current", "acl.denied": "current",
+}
+
+_MCP_PREFIX = "mcp."
+_REQUIRED_NONEMPTY = (
+    "ts", "actor_name", "delegation_chain", "app_version", "action", "tool",
+    "params", "policy_version", "decision", "result", "trace_id", "prev_hash", "entry_hash",
+)
+
+
+def retention_days() -> int:
+    """日志留存天数，默认 1095（3 年），下限 180 天。"""
+    try:
+        return max(180, int(db.get_setting("audit.retention_days", 1095)))
+    except (TypeError, ValueError):
+        return 1095
+
+
+def month_range(month: str) -> tuple[float, float]:
+    """返回本地时区 YYYY-MM 月的 [start, end) Unix 时间戳。"""
+    import calendar
+    import datetime
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", str(month or "")):
+        raise ValueError("month 须为 YYYY-MM")
+    year, mon = (int(x) for x in month.split("-"))
+    start = datetime.datetime(year, mon, 1).timestamp()
+    end = datetime.datetime(year + (mon == 12), (mon % 12) + 1, 1).timestamp()
+    return start, end
+
+
+def query_events(*, ts_from=None, ts_to=None, actor=None, action=None,
+                 decision=None, trace_id=None, page: int = 1, page_size: int = 50) -> dict:
+    where, params = [], []
+    if ts_from is not None:
+        where.append("ts >= ?"); params.append(float(ts_from))
+    if ts_to is not None:
+        where.append("ts < ?"); params.append(float(ts_to))
+    if actor:
+        where.append("(actor_name=? OR CAST(actor_user_id AS TEXT)=?)")
+        params.extend([str(actor), str(actor)])
+    if action:
+        where.append("action=?"); params.append(str(action))
+    if decision:
+        where.append("decision=?"); params.append(str(decision))
+    if trace_id:
+        where.append("trace_id=?"); params.append(str(trace_id))
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    page = max(1, int(page))
+    page_size = max(1, min(int(page_size), 200))
+    conn = db.get_conn()
+    total = conn.execute("SELECT COUNT(*) c FROM audit_log" + clause, tuple(params)).fetchone()["c"]
+    rows = conn.execute(
+        "SELECT * FROM audit_log" + clause + " ORDER BY id DESC LIMIT ? OFFSET ?",
+        (*params, page_size, (page - 1) * page_size),
+    ).fetchall()
+    return {"total": total, "page": page, "page_size": page_size,
+            "events": [dict(r) for r in rows]}
+
+
+def _sensitive_leaks(rows) -> list:
+    hits = []
+    for row in rows:
+        rid = row["id"]
+        blob = " ".join(str(row.get(k) or "") for k in ("params", "error", "tool"))
+        if re.search(r"sk-[A-Za-z0-9_-]{12,}", blob):
+            hits.append(rid)
+            continue
+        try:
+            parsed = json.loads(row.get("params") or "{}")
+        except Exception:
+            hits.append(rid)
+            continue
+        stack = [parsed]
+        bad = False
+        while stack and not bad:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                for k, v in cur.items():
+                    if _SENSITIVE_KEY.search(str(k)) and v != "***":
+                        bad = True
+                        break
+                    if isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(cur, list):
+                stack.extend(cur)
+        if bad:
+            hits.append(rid)
+    return hits
+
+
+def coverage_report() -> dict:
+    """审计全覆盖核查：必记事件、12 字段、敏感键泄露与哈希链。"""
+    with db.write_lock:
+        rows = [dict(r) for r in db.get_conn().execute(
+            "SELECT * FROM audit_log ORDER BY id"
+        ).fetchall()]
+    chain = verify_chain()
+    present = {r["action"] for r in rows}
+    missing, pending, covered = [], [], []
+    for action, state in REQUIRED_EVENTS.items():
+        if state == "pending":
+            pending.append(action)
+            continue
+        if action in present:
+            covered.append(action)
+        else:
+            missing.append(action)
+    mcp_ok = any(a.startswith(_MCP_PREFIX) for a in present)
+    if not mcp_ok:
+        missing.append("mcp.<tool>")
+    bad_fields = []
+    for r in rows:
+        absent = [k for k in _REQUIRED_NONEMPTY if r.get(k) in (None, "")]
+        if absent:
+            bad_fields.append({"id": r["id"], "fields": absent})
+    leaks = _sensitive_leaks(rows)
+    ok = chain["ok"] and not missing and not bad_fields and not leaks
+    return {
+        "ok": ok,
+        "total_events": len(rows),
+        "chain": chain,
+        "required": len(REQUIRED_EVENTS) - len(pending) + 1,  # 含 mcp.<tool>
+        "covered": len(covered) + (1 if mcp_ok else 0),
+        "missing": sorted(missing),
+        "pending": sorted(pending),
+        "field_errors": bad_fields[:50],
+        "sensitive_leaks": leaks[:50],
+    }
+
+
+def export_month_jsonl(month: str, *, actor=None) -> tuple[str, int]:
+    """导出某月完整哈希链 JSONL（含首尾哈希元信息行），并写 audit.export。"""
+    start, end = month_range(month)
+    with db.write_lock:
+        rows = [dict(r) for r in db.get_conn().execute(
+            "SELECT * FROM audit_log WHERE ts>=? AND ts<? ORDER BY id", (start, end)
+        ).fetchall()]
+    path = db.DATA_DIR / "audit" / f"audit-{month}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    count = len(rows)
+    first_prev = rows[0]["prev_hash"] if rows else GENESIS_HASH
+    last_hash = rows[-1]["entry_hash"] if rows else GENESIS_HASH
+    with path.open("w", encoding="utf-8") as f:
+        f.write(json.dumps({"kind": "header", "month": month, "count": count,
+                            "first_prev_hash": first_prev}, ensure_ascii=False) + "\n")
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        f.write(json.dumps({"kind": "footer", "month": month, "count": count,
+                            "last_entry_hash": last_hash}, ensure_ascii=False) + "\n")
+    audit_event("audit.export", actor=actor, resource_type="audit_export",
+                resource_id=month, params={"month": month, "count": count,
+                                           "first_prev_hash": first_prev, "last_entry_hash": last_hash})
+    return str(path), count
+
+
+def archive_month(month: str, *, actor=None) -> dict:
+    """月度归档：默认只导出不删除（append-only 触发器保护），并写 audit.archive。"""
+    path, count = export_month_jsonl(month, actor=actor)
+    result = {"month": month, "path": path, "count": count,
+              "retention_days": retention_days(), "auto_prune": False}
+    audit_event("audit.archive", actor=actor, resource_type="audit_export",
+                resource_id=month, params={"month": month, "count": count,
+                                           "auto_prune": False})
+    return result
 
 
 def export_audit_jsonl(path, start_id: int = 1) -> int:

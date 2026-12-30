@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import time
-from . import audit, authz, bm25 as bm25_mod, db
+from . import audit, authz, bm25 as bm25_mod, citations, db, redaction
 from . import notes as note_mod
 from . import graph_context as gc
 from .config import get_settings
@@ -37,7 +37,9 @@ async def rewrite_query(query: str, history: list):
         text, usage = await llm_chat(
             [{
                 "role": "user",
-                "content": get_prompt("rewrite").format(history="\n".join(lines), query=query),
+                "content": redaction.redact_for_prompt(
+                    get_prompt("rewrite").format(history="\n".join(lines), query=query), web=True
+                ),
             }],
             stream=False,
             temperature=0.0,
@@ -133,10 +135,12 @@ async def build_web_query(query: str, chunks, history=None) -> tuple:
     hist = _history_context(history)
     if not ctx and not hist:
         return _fallback_web_query(query, chunks, history), None
-    prompt = get_prompt("web_query").format(
-        query=query,
-        context=ctx or "（无本地检索资料）",
-        history=hist or "（无历史对话）",
+    prompt = redaction.redact_for_prompt(
+        get_prompt("web_query").format(
+            query=query,
+            context=ctx or "（无本地检索资料）",
+            history=hist or "（无历史对话）",
+        ), web=True,
     )
     try:
         text, usage = await asyncio.wait_for(
@@ -367,6 +371,7 @@ async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
         from . import websearch
         web_query, wq_usage = await build_web_query(query, chunks, history)
         _add_usage(aux, wq_usage)
+        web_query = redaction.redact_for_prompt(web_query, web=True)
         web_ctx["query"] = web_query
         try:
             got = await asyncio.wait_for(
@@ -385,54 +390,69 @@ async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
         graph_ctx["notes"] = await asyncio.to_thread(
             note_mod.context_for_chunks, chunks, scope=s
         )
+    if redaction.enabled():
+        policies = [redaction.policy_for_kb(k) for k in (s.kb_ids or [])]
+        chunks = redaction.redact_chunks(chunks, policies)
+        graph_ctx = redaction.redact_graph_ctx(graph_ctx, policies)
+        if web_ctx.get("error"):
+            web_ctx["error"] = redaction.redact_for_prompt(web_ctx["error"], web=True)
     return chunks, graph_ctx, aux, web_ctx
 
 
-def build_context(chunks, graph_ctx, max_chars=6000):
+def build_context(chunks, graph_ctx, max_chars=6000, *, return_used=False):
 
     parts = []
     narrative = (graph_ctx or {}).get("narrative") or ""
-    used = 0
+    used_chars = 0
     if narrative:
         n = narrative[:1800]
         parts.append(n)
-        used += len(n)
+        used_chars += len(n)
 
-
+    used = []
     web_count = sum(1 for c in (chunks or []) if c.get("source") == "web")
     reserve = min(max_chars // 2, web_count * 1600)
-    for i, c in enumerate(chunks, 1):
+    number = 0
+    for i, c in enumerate(chunks or [], 1):
         is_web = c.get("source") == "web"
         text = (c.get("text") or "")[:1500 if is_web else 1200]
         if is_web and c.get("url"):
             text = f"（网页来源：{c['url']}）\n{text}"
         if is_web:
             reserve = max(0, reserve - 1600)
-            avail = max_chars - used
+            avail = max_chars - used_chars
         else:
-            avail = max_chars - used - reserve
+            avail = max_chars - used_chars - reserve
         if avail <= 0:
             if is_web:
                 break
-
-
-
-            parts.append(f"[{i}] （该段因上下文篇幅限制未纳入）")
+            if not return_used:
+                parts.append(f"[{i}] （该段因上下文篇幅限制未纳入）")
             continue
-        text = text[:avail]
-        parts.append(f"[{i}] {text}")
-        used += len(f"[{i}] {text}")
+        sent_text = text[:avail]
+        if not sent_text:
+            continue
+        number += 1
+        parts.append(f"[{number}] {sent_text}")
+        used_chars += len(f"[{number}] {sent_text}")
+        if return_used:
+            used.append({"n": number, "chunk": c, "sent_text": sent_text})
     ctx = "\n\n".join(parts)
-    if graph_ctx.get("triples"):
+    if (graph_ctx or {}).get("triples"):
         trip = "\n".join(f"- {t}" for t in graph_ctx["triples"][:40])
-        ctx += f"\n\n【知识图谱三元组（文档中抽取的事实）】\n{trip}"
+        header = "【知识图谱提示（仅作线索，结论须另标原文编号）】" if return_used \
+            else "【知识图谱三元组（文档中抽取的事实）】"
+        ctx += f"\n\n{header}\n{trip}"
     if (graph_ctx or {}).get("notes"):
         ctx += "\n\n" + graph_ctx["notes"][:2000]
-    return ctx
+    return (ctx, used) if return_used else ctx
 
 
-def refs_payload(chunks, graph_ctx):
+def _quote_hash(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
 
+
+def _ref_doc_names(chunks) -> dict:
     conn = db.get_conn()
     doc_ids = set()
     for c in chunks:
@@ -444,11 +464,63 @@ def refs_payload(chunks, graph_ctx):
                 pass
     names = {}
     if doc_ids:
-        marks = ",".join("?" * len(doc_ids))
-        for r in conn.execute(
-            f"SELECT id, filename FROM documents WHERE id IN ({marks})", tuple(doc_ids)
-        ).fetchall():
-            names[r["id"]] = r["filename"]
+        for part in db.in_batches(sorted(doc_ids)):
+            marks = ",".join("?" * len(part))
+            for r in conn.execute(
+                f"SELECT id, filename FROM documents WHERE id IN ({marks})", tuple(part)
+            ).fetchall():
+                names[r["id"]] = r["filename"]
+    return names
+
+
+def refs_payload(chunks_or_used, graph_ctx=None, *, from_used: bool = False):
+    """from_used=True 时严格按 used 契约生成，text 与模型所见逐字一致。"""
+    conn = db.get_conn()
+    if from_used:
+        used = chunks_or_used or []
+        names = _ref_doc_names([u["chunk"] for u in used])
+        refs = []
+        for u in used:
+            c = u["chunk"]
+            sent_text = u["sent_text"]
+            doc_id = c.get("doc_id")
+            key = None
+            if doc_id is not None:
+                try:
+                    key = int(doc_id)
+                except (TypeError, ValueError):
+                    pass
+            if c.get("source") == "web":
+                doc = c.get("title") or c.get("url") or "网页"
+            elif key is not None:
+                doc = names.get(key, f"文档#{doc_id}")
+            else:
+                doc = "图谱洞察"
+            cid = c.get("chunk_id")
+            row = None
+            if cid is not None and c.get("source") != "web":
+                row = conn.execute(
+                    "SELECT char_start,char_end,page_no FROM chunks WHERE id=?", (cid,)
+                ).fetchone()
+            refs.append({
+                "n": u["n"],
+                "doc": doc,
+                "doc_id": key,
+                "score": round(float(c.get("score", 0)), 4),
+                "text": sent_text,
+                "quote_sha256": _quote_hash(sent_text),
+                "char_start": row["char_start"] if row and row["char_start"] >= 0 else -1,
+                "char_end": row["char_end"] if row and row["char_end"] >= 0 else -1,
+                "page_no": row["page_no"] if row else None,
+                "chunk_id": cid,
+                "url": c.get("url"),
+                "source": c.get("source"),
+            })
+        return refs
+
+    # 兼容旧调用（retrieve-preview / 旧单测）
+    chunks = chunks_or_used or []
+    names = _ref_doc_names(chunks)
     refs = []
     for i, c in enumerate(chunks, 1):
         doc_id = c.get("doc_id")
@@ -464,21 +536,35 @@ def refs_payload(chunks, graph_ctx):
             doc = names.get(key, f"文档#{doc_id}")
         else:
             doc = "图谱洞察"
+        text = c["text"][:600]
+        cid = c.get("chunk_id")
+        row = None
+        if cid is not None and c.get("source") != "web":
+            row = conn.execute(
+                "SELECT char_start,char_end,page_no FROM chunks WHERE id=?", (cid,)
+            ).fetchone()
         refs.append({
             "n": i,
             "doc": doc,
+            "doc_id": key,
             "score": round(float(c.get("score", 0)), 4),
-            "text": c["text"][:600],
-            "chunk_id": c.get("chunk_id"),
+            "text": text,
+            "quote_sha256": _quote_hash(text),
+            "char_start": row["char_start"] if row and row["char_start"] >= 0 else -1,
+            "char_end": row["char_end"] if row and row["char_end"] >= 0 else -1,
+            "page_no": row["page_no"] if row else None,
+            "chunk_id": cid,
             "url": c.get("url"),
             "source": c.get("source"),
         })
     return refs
 
 
-def _refs_and_context(chunks, graph_ctx, max_chars):
-
-    return refs_payload(chunks, graph_ctx), build_context(chunks, graph_ctx, max_chars=max_chars)
+def _refs_and_context(chunks, graph_ctx, max_chars, *, from_used: bool = False):
+    if from_used:
+        ctx, used = build_context(chunks, graph_ctx, max_chars=max_chars, return_used=True)
+        return refs_payload(used, from_used=True), ctx, used
+    return refs_payload(chunks, graph_ctx), build_context(chunks, graph_ctx, max_chars=max_chars), None
 
 
 def _compose_stats(model_name: str, messages, answer_text: str, usage: dict | None,
@@ -518,6 +604,27 @@ def _compose_stats(model_name: str, messages, answer_text: str, usage: dict | No
     }
 
 
+def _clean_answer(answer: str, report: dict, valid_nums: set) -> str:
+    """移除未引用与未通过的句子，仅保留有效引用的事实句。"""
+    bad = set(report.get("uncited_sentences") or [])
+    bad.update(u["sentence"] for u in (report.get("unsupported") or []))
+    out = []
+    for c in citations.split_claims(answer):
+        if c.exempt or not c.cites or any(n not in valid_nums for n in c.cites):
+            continue
+        if c.sentence in bad:
+            continue
+        out.append(c.sentence)
+    return "\n".join(out).strip()
+
+
+def _extractive_fallback(used: list[dict]) -> str:
+    if not used:
+        return "（没有可用原文片段）"
+    parts = [f"[{u['n']}] {u['sent_text'][:400]}。" for u in used[:3]]
+    return "根据资料：" + " ".join(parts) + "（以上为原文摘录，未生成推断内容）"
+
+
 async def answer_stream_events(query: str, history: list, mode_override: str = None,
                               kb_id: int = None, web: bool = False, reasoning: str = None,
                               scope=None):
@@ -544,6 +651,8 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
                 "graph_paths": [],
                 "notes": "",
                 "search_query": None,
+                "citation_contract": 2,
+                "citation_mode": "none",
             },
         }
         messages = [{"role": "system", "content": get_prompt("natural")}]
@@ -591,21 +700,56 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
 
 
     max_ctx = context_budget_chars(cfg, web=any(c.get("source") == "web" for c in chunks))
-    refs, ctx = await asyncio.to_thread(_refs_and_context, chunks, graph_ctx, max_ctx)
-    yield {
-        "event": "meta",
-        "data": {
-            "mode": effective_mode,
-            "refs": refs,
-            "graph_entities": graph_ctx.get("entities", []),
-            "graph_triples": graph_ctx.get("triples", [])[:20],
-            "graph_narrative": (graph_ctx.get("narrative") or "")[:1600],
-            "graph_paths": [p.get("text") for p in (graph_ctx.get("paths") or [])][:6],
-            "notes": (graph_ctx.get("notes") or "")[:1200],
-            "search_query": search_query if search_query != query else None,
-            "web": web_ctx,
-        },
+    refs, ctx, used = await asyncio.to_thread(
+        _refs_and_context, chunks, graph_ctx, max_ctx, from_used=True
+    )
+    cite_cfg = cfg.get("citations", {}) or {}
+    citation_mode = str(cite_cfg.get("mode") or "warn").lower()
+    if citation_mode not in ("off", "warn", "enforce", "strict_stream"):
+        citation_mode = "warn"
+    min_support = float(cite_cfg.get("min_lexical_support") or citations.LEXICAL_THRESHOLD)
+    judge = citations.llm_judge if cite_cfg.get("judge") == "llm" else None
+    meta = {
+        "mode": effective_mode,
+        "refs": refs,
+        "graph_entities": graph_ctx.get("entities", []),
+        "graph_triples": graph_ctx.get("triples", [])[:20],
+        "graph_narrative": (graph_ctx.get("narrative") or "")[:1600],
+        "graph_paths": [p.get("text") for p in (graph_ctx.get("paths") or [])][:6],
+        "notes": (graph_ctx.get("notes") or "")[:1200],
+        "search_query": (redaction.redact_for_prompt(search_query, web=True)
+                         if search_query and search_query != query else None),
+        "web": web_ctx,
+        "citation_contract": 2,
+        "citation_mode": citation_mode,
     }
+
+    # 拒答闸门：最高相关分低于阈值且无图谱证据时不调用生成模型
+    abstain_min = (cfg.get("retrieval", {}) or {}).get("abstain_min_score")
+    if abstain_min is not None and chunks and effective_mode != "web":
+        max_score = max(float(c.get("score", 0) or 0) for c in chunks)
+        if max_score < float(abstain_min) and not graph_ctx.get("triples") and not graph_ctx.get("narrative"):
+            msg = "知识库中暂无与该问题相关的信息。请先上传文档，或尝试更换检索模式 / 关键词。"
+            meta["abstained"] = True
+            meta["abstain_reason"] = "low_relevance"
+            yield {"event": "meta", "data": meta}
+            yield {"event": "delta", "data": {"text": msg}}
+            audit.audit_event("citation.abstain", decision="allow", result="ok",
+                              tool="rag.answer", params={"reason": "low_relevance",
+                                                         "threshold": float(abstain_min),
+                                                         "max_score": round(max_score, 4),
+                                                         "chunks": len(chunks)})
+            yield {"event": "stats", "data": {
+                "model": model_name, "prompt_tokens": 0, "completion_tokens": 0,
+                "total_tokens": 0, "aux_tokens": aux["total_tokens"],
+                "context_window": window,
+                "estimated": aux["estimated"], "ttft_ms": None, "gen_ms": None,
+                "tps": None, "latency_ms": round((time.perf_counter() - t_total0) * 1000),
+            }}
+            yield {"event": "done", "data": {}}
+            return
+
+    yield {"event": "meta", "data": meta}
 
     if not chunks and not graph_ctx.get("triples") and not graph_ctx.get("narrative"):
         if web:
@@ -630,21 +774,26 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
     system_prompt = get_prompt("web") if effective_mode == "web" else get_prompt("system")
     messages = [{"role": "system", "content": system_prompt}]
     for h in history[-6:]:
-        messages.append({"role": h["role"], "content": h["content"]})
-
+        messages.append({
+            "role": h["role"],
+            "content": redaction.redact_for_prompt(h["content"], web=True),
+        })
 
     hint = ""
     if search_query and search_query != query:
         hint += f"【当前问题的独立表述（已按对话历史消解指代）】\n{search_query}\n\n"
     if web_ctx.get("query"):
         hint += f"【本次联网检索式】\n{web_ctx['query']}\n\n"
+    hint = redaction.redact_for_prompt(hint, web=True)
+    safe_query = redaction.redact_for_prompt(query, web=True)
     messages.append({
         "role": "user",
-        "content": f"{hint}【参考资料】\n{ctx}\n\n【用户问题】\n{query}",
+        "content": f"{hint}【参考资料】\n{ctx}\n\n【用户问题】\n{safe_query}",
     })
 
     t0 = time.perf_counter()
     ttft_ms, usage, full = None, None, []
+    strict = citation_mode == "strict_stream"
     try:
         stream = await llm_chat(messages, stream=True, temperature=0.3, reasoning=reasoning)
         async for piece, u in stream:
@@ -654,19 +803,53 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
             if u:
                 usage = u
             full.append(piece)
-            yield {"event": "delta", "data": {"text": piece}}
+            if not strict and piece:
+                yield {"event": "delta", "data": {"text": piece}}
     except ProviderError as e:
         if full:
             yield {"event": "error", "data": {"message": f"生成中断：{e}"}}
         else:
             yield {"event": "error", "data": {"message": f"LLM 调用失败：{e}"}}
         return
-    if not "".join(full).strip():
 
-        hint = "（未收到回答正文：模型流式响应为空。可在「模型设置」调大生成上限与续写轮数，或调小引用条数后重试。）"
-        full.append(hint)
-        yield {"event": "delta", "data": {"text": hint}}
-    stats = _compose_stats(model_name, messages, "".join(full), usage, t0, ttft_ms)
+    final_text = "".join(full)
+    if not final_text.strip():
+        final_text = "（未收到回答正文：模型流式响应为空。可在「模型设置」调大生成上限与续写轮数，或调小引用条数后重试。）"
+        yield {"event": "delta", "data": {"text": final_text}}
+
+    report = None
+    if citation_mode != "off" and refs:
+        report = await citations.verify(
+            final_text, refs, judge=judge,
+            min_lexical_support=min_support, mode=citation_mode,
+        )
+        if citation_mode in ("enforce", "strict_stream") and not report["passed"]:
+            valid_nums = {int(r["n"]) for r in refs}
+            cleaned = _clean_answer(final_text, report, valid_nums)
+            if cleaned and citations._CITE_RE.search(cleaned):
+                final_text = cleaned
+            else:
+                final_text = _extractive_fallback(used)
+            report = await citations.verify(
+                final_text, refs, judge=None,
+                min_lexical_support=min_support, mode=citation_mode,
+            )
+            report["replaced"] = True
+        if strict:
+            yield {"event": "citation_report", "data": report}
+            for c in citations.split_claims(final_text):
+                yield {"event": "delta", "data": {"text": c.sentence}}
+        else:
+            if citation_mode == "enforce" and report.get("replaced"):
+                yield {"event": "citation_report", "data": report}
+                yield {"event": "replace", "data": {"text": final_text}}
+            elif citation_mode != "off":
+                yield {"event": "citation_report", "data": report}
+    elif strict:
+        for c in citations.split_claims(final_text):
+            yield {"event": "delta", "data": {"text": c.sentence}}
+
+    stats = _compose_stats(model_name, messages, final_text, usage, t0, ttft_ms)
     stats["aux_tokens"] = aux["total_tokens"]
     stats["context_window"] = window
     if aux["estimated"]:

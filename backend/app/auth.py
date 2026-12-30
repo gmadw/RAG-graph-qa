@@ -173,6 +173,9 @@ def update_user(user_id: int, *, role=None, clearance=None, disabled=None, displ
         authz.invalidate_acl()
         audit.audit_event("user.update", actor=actor, resource_type="user", resource_id=user_id,
                           params={"role": role, "clearance": clearance, "disabled": disabled})
+        if disabled is not None:
+            audit.audit_event("user.disable", actor=actor, resource_type="user",
+                              resource_id=user_id, params={"disabled": bool(disabled)})
     return get_user(user_id)
 
 

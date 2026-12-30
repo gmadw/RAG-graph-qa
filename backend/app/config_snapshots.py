@@ -7,7 +7,7 @@ import os
 import time
 from pathlib import Path
 
-from . import audit, config, db
+from . import audit, config, db, jobs
 
 HIGH_RISK_SECTIONS = ("llm", "embedding", "rerank", "ocr")
 HIGH_RISK_FIELDS = ("base_url", "model", "reasoning_level", "reasoning_protocol", "temperature")
@@ -103,21 +103,16 @@ def finalize(snapshot_id: int, *, passed: bool, run_id: int | None = None, actor
 def begin_embedding_transition(new_tag: str, *, actor=None) -> int:
     """写 pending_embed_tag 并为每个有 chunk 的文档入队 reembed；active 保持不变。"""
     db.set_setting("index.pending_embed_tag", new_tag)
-    now = time.time()
-    with db.write_lock:
-        conn = db.get_conn()
-        doc_ids = [r["doc_id"] for r in conn.execute(
-            "SELECT DISTINCT doc_id FROM chunks WHERE doc_id IS NOT NULL"
-        ).fetchall()]
-        conn.executemany(
-            "INSERT INTO ingestion_jobs(doc_id,kind,status,attempts,max_attempts,payload,created_at) "
-            "VALUES(?,'reembed','pending',0,3,?,?)",
-            [(did, json.dumps({"embed_tag": new_tag}), now) for did in doc_ids],
-        )
-        conn.commit()
+    rows = db.get_conn().execute(
+        "SELECT DISTINCT c.doc_id, d.kb_id FROM chunks c "
+        "JOIN documents d ON d.id=c.doc_id WHERE c.doc_id IS NOT NULL"
+    ).fetchall()
+    for r in rows:
+        jobs.enqueue("reembed", doc_id=r["doc_id"], kb_id=r["kb_id"],
+                     payload={"embed_tag": new_tag}, actor=actor, replace_pending=False)
     audit.audit_event("embedding.reembed_started", actor=actor,
-                      params={"pending_tag": new_tag, "docs": len(doc_ids)})
-    return len(doc_ids)
+                      params={"pending_tag": new_tag, "docs": len(rows)})
+    return len(rows)
 
 
 def complete_embedding_transition(*, actor=None) -> str:
@@ -126,7 +121,7 @@ def complete_embedding_transition(*, actor=None) -> str:
     if not pending:
         raise ValueError("没有待切换的 embedding tag")
     remaining = db.get_conn().execute(
-        "SELECT COUNT(*) c FROM ingestion_jobs WHERE kind='reembed' AND status!='done'"
+        "SELECT COUNT(*) c FROM ingestion_jobs WHERE kind='reembed' AND status IN ('pending','running')"
     ).fetchone()["c"]
     if remaining:
         raise ValueError(f"仍有 {remaining} 个 reembed 任务未完成")
@@ -134,4 +129,12 @@ def complete_embedding_transition(*, actor=None) -> str:
     db.set_setting("index.pending_embed_tag", "")
     db.invalidate_search_cache()
     audit.audit_event("embedding.active_switched", actor=actor, params={"active_tag": pending})
+    # 过渡期新入库文档可能使用旧的 active tag，补入队使其在切换后追平新模型
+    stale = db.get_conn().execute(
+        "SELECT DISTINCT c.doc_id, d.kb_id FROM chunks c JOIN documents d ON d.id=c.doc_id "
+        "WHERE c.embed_tag != ? AND c.doc_id IS NOT NULL", (pending,)
+    ).fetchall()
+    for r in stale:
+        jobs.enqueue("reembed", doc_id=r["doc_id"], kb_id=r["kb_id"],
+                     payload={"embed_tag": pending}, actor=actor, replace_pending=False)
     return pending

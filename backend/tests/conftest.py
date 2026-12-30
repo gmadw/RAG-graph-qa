@@ -26,6 +26,8 @@ _FLAT_SETTINGS = ("auth.setup", "auth.mode", "security.acl_epoch", "security.pol
 
 @pytest.fixture(scope="session", autouse=True)
 def _init_db():
+    from app import jobs
+    jobs.set_inline(True)
     db.init_db()
 
 
@@ -39,6 +41,8 @@ def _clean_db():
     conn.commit()
 
     db.invalidate_search_cache()
+    from app import jobs
+    jobs._RESULTS.clear()
     db._seed_default_kb(conn)
     from app import prompts
     prompts.ensure_seeded()

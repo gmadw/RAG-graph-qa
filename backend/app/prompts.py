@@ -200,6 +200,9 @@ def create_draft(name: str, content: str, created_by: int | None = None) -> dict
         )
         conn.commit()
         vid = cur.lastrowid
+    from . import audit
+    audit.audit_event("prompt.draft", resource_type="prompt_version", resource_id=vid,
+                      params={"name": name, "version": version, "sha256": sha})
     return dict(conn.execute("SELECT * FROM prompt_versions WHERE id=?", (vid,)).fetchone())
 
 

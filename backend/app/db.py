@@ -281,6 +281,7 @@ CREATE TABLE IF NOT EXISTS ingestion_jobs(
   kind TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending',
   attempts INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 3,
+  batch_id TEXT DEFAULT '',
   payload TEXT DEFAULT '{}', error TEXT DEFAULT '',
   created_at REAL, started_at REAL, finished_at REAL, lease_until REAL
 );
@@ -495,6 +496,9 @@ def _migrate(conn):
         "char_end": "INTEGER DEFAULT -1",
         "page_no": "INTEGER",
     })
+    _ensure_columns(conn, "ingestion_jobs", {
+        "batch_id": "TEXT DEFAULT ''",
+    })
 
     # 存量数据回填：知识库默认 L1，文档继承所属知识库默认密级
     existing = {r["name"] for r in conn.execute(
@@ -568,13 +572,15 @@ def set_setting(key: str, value):
 
 
 
-def create_kb(name: str, description: str = "", source_dir: str = "") -> int:
+def create_kb(name: str, description: str = "", source_dir: str = "",
+              redaction_policy: str = "off") -> int:
     with write_lock:
         conn = get_conn()
         cur = conn.execute(
-            "INSERT INTO knowledge_bases(name,description,source_dir,created_at) VALUES(?,?,?,?)",
+            "INSERT INTO knowledge_bases(name,description,source_dir,redaction_policy,created_at) "
+            "VALUES(?,?,?,?,?)",
             ((name or "未命名知识库").strip()[:60], (description or "").strip()[:200],
-             (source_dir or "").strip(), time.time()),
+             (source_dir or "").strip(), redaction_policy or "off", time.time()),
         )
         conn.commit()
         return cur.lastrowid
@@ -603,19 +609,18 @@ def list_kbs():
     return [dict(r) for r in rows]
 
 
-def rename_kb(kb_id: int, name: str, description: str = None):
+def rename_kb(kb_id: int, name: str, description: str = None, redaction_policy: str = None):
+    fields = {"name": (name or "").strip()[:60]}
+    if description is not None:
+        fields["description"] = (description or "").strip()[:200]
+    if redaction_policy is not None:
+        fields["redaction_policy"] = redaction_policy
     with write_lock:
         conn = get_conn()
-        if description is None:
-            conn.execute(
-                "UPDATE knowledge_bases SET name=? WHERE id=?",
-                ((name or "").strip()[:60], kb_id),
-            )
-        else:
-            conn.execute(
-                "UPDATE knowledge_bases SET name=?, description=? WHERE id=?",
-                ((name or "").strip()[:60], (description or "").strip()[:200], kb_id),
-            )
+        conn.execute(
+            "UPDATE knowledge_bases SET " + ",".join(f"{k}=?" for k in fields) + " WHERE id=?",
+            (*fields.values(), kb_id),
+        )
         conn.commit()
 
 
@@ -730,17 +735,29 @@ def get_document(doc_id: int, scope=None):
     return dict(row) if visible else None
 
 
+def prune_orphan_entities() -> int:
+    """删除不再被任何关系引用的实体及其别名，返回删除数量。"""
+    with write_lock:
+        conn = get_conn()
+        ids = [r["id"] for r in conn.execute(
+            "SELECT e.id FROM entities e WHERE NOT EXISTS "
+            "(SELECT 1 FROM relations r WHERE r.head_id=e.id OR r.tail_id=e.id)"
+        ).fetchall()]
+        for part in in_batches(ids, 400):
+            marks = ",".join("?" * len(part))
+            conn.execute(f"DELETE FROM entity_aliases WHERE entity_id IN ({marks})", tuple(part))
+            conn.execute(f"DELETE FROM entities WHERE id IN ({marks})", tuple(part))
+        if ids:
+            conn.commit()
+        return len(ids)
+
+
 def clear_doc_relations(doc_id: int):
 
     with write_lock:
         conn = get_conn()
         conn.execute("DELETE FROM relations WHERE doc_id=?", (doc_id,))
-        conn.execute(
-
-
-            "DELETE FROM entities WHERE NOT EXISTS "
-            "(SELECT 1 FROM relations r WHERE r.head_id=entities.id OR r.tail_id=entities.id)"
-        )
+        prune_orphan_entities()
         conn.commit()
 
 
@@ -759,12 +776,7 @@ def reset_document_for_reprocess(doc_id: int):
         conn.execute("DELETE FROM relations WHERE doc_id=?", (doc_id,))
 
         conn.execute("DELETE FROM note_links WHERE src_doc_id=?", (doc_id,))
-        conn.execute(
-
-
-            "DELETE FROM entities WHERE NOT EXISTS "
-            "(SELECT 1 FROM relations r WHERE r.head_id=entities.id OR r.tail_id=entities.id)"
-        )
+        prune_orphan_entities()
         conn.execute(
             "UPDATE documents SET status='pending', stage='', error='', chunk_count=0, "
             "triple_count=0, embed_tag='' WHERE id=?",
@@ -798,13 +810,13 @@ def delete_document(doc_id: int):
 
         conn.execute("DELETE FROM note_links WHERE src_doc_id=?", (doc_id,))
         conn.execute("UPDATE note_links SET dst_doc_id=NULL WHERE dst_doc_id=?", (doc_id,))
-        conn.execute(
-
-
-            "DELETE FROM entities WHERE NOT EXISTS "
-            "(SELECT 1 FROM relations r WHERE r.head_id=entities.id OR r.tail_id=entities.id)"
-        )
+        prune_orphan_entities()
         conn.execute("DELETE FROM documents WHERE id=?", (doc_id,))
+        conn.execute(
+            "UPDATE ingestion_jobs SET status='cancelled', error='document deleted', "
+            "finished_at=? WHERE doc_id=? AND status IN ('pending','running')",
+            (time.time(), doc_id),
+        )
         conn.commit()
     invalidate_search_cache()
 
@@ -818,16 +830,47 @@ def delete_document(doc_id: int):
                 pass
 
 
+def upsert_document_text(doc_id: int, text: str, sha256: str = ""):
+    import hashlib
+    digest = sha256 or hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+    with write_lock:
+        conn = get_conn()
+        conn.execute(
+            "INSERT INTO document_texts(doc_id,text,sha256,updated_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(doc_id) DO UPDATE SET text=excluded.text, sha256=excluded.sha256, "
+            "updated_at=excluded.updated_at",
+            (doc_id, text or "", digest, time.time()),
+        )
+        conn.commit()
+
+
+def get_document_text(doc_id: int):
+    row = get_conn().execute("SELECT * FROM document_texts WHERE doc_id=?", (doc_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def get_chunk(chunk_id: int):
+    row = get_conn().execute("SELECT * FROM chunks WHERE id=?", (chunk_id,)).fetchone()
+    return dict(row) if row else None
+
+
 def insert_chunks(doc_id: int, embed_tag: str, items):
 
     from . import bm25
     with write_lock:
         conn = get_conn()
         fts_rows = []
-        for idx, text, vec in items:
+        for item in items:
+            if len(item) == 3:
+                idx, text, vec = item
+                cs, ce, pno = -1, -1, None
+            else:
+                idx, text, vec, cs, ce, pno = item[:6]
             cur = conn.execute(
-                "INSERT INTO chunks(doc_id,chunk_index,text,vector,embed_tag) VALUES(?,?,?,?,?)",
-                (doc_id, idx, text, vec.tobytes() if vec is not None else None, embed_tag),
+                "INSERT INTO chunks(doc_id,chunk_index,text,vector,embed_tag,char_start,char_end,page_no) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (doc_id, idx, text, vec.tobytes() if vec is not None else None, embed_tag,
+                 cs if cs is not None else -1, ce if ce is not None else -1, pno),
             )
             fts_rows.append((cur.lastrowid, text or ""))
         bm25.index_chunks(conn, fts_rows)

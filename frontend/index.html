@@ -54,6 +54,7 @@
   </aside>
 
   <main class="main">
+    <div class="index-banner" id="index-banner" hidden></div>
 
     <section class="view active" id="view-chat">
       <div class="chat-toolbar">
@@ -134,7 +135,8 @@
         <div class="kb-source" id="kb-source" style="display:none">
           <span class="kb-source-label">文件夹来源</span>
           <code id="kb-source-path"></code>
-          <span class="kb-source-hint">原地索引，不复制文件；目录内容变化后点「重扫目录」</span>
+          <span class="sync-badge" id="kb-sync-badge"></span>
+          <span class="kb-source-hint" id="kb-sync-text">原地索引，不复制文件；目录内容变化后点「重扫目录」</span>
         </div>
         <div class="upload-zone" id="upload-zone">
           <div class="uz-head">
@@ -370,6 +372,22 @@
             <div class="preset-note" id="onto-note">修改本体后，对已有文档点「建图谱」可全量重建以应用新类型。</div>
           </div>
 
+          <div class="card">
+            <h3>数据同步与去标识化</h3>
+            <div class="desc">文件夹来源知识库按周期自动增量同步（新增 / 修改 / 删除），任务持久化到数据库，重启后自动恢复。上传型知识库无上游源，标记为「非同步库」。</div>
+            <div class="field-grid">
+              <div class="field"><label>定时同步</label>
+                <label class="switch" style="margin-top:6px"><input type="checkbox" id="sync-enabled" checked> 开启后台调度</label>
+              </div>
+              <div class="field"><label>同步周期（分钟）</label><input id="sync-interval" type="number" min="1" max="1440" value="15"></div>
+              <div class="field"><label>新鲜度 SLA（分钟）</label><input id="sync-sla" type="number" min="1" max="10080" value="60"></div>
+              <div class="field full"><label>去标识化总开关</label>
+                <label class="switch" style="margin-top:6px"><input type="checkbox" id="redaction-enabled"> 启用 PII 去标识化（各知识库再设置 off / basic / strict）</label>
+                <div class="hint">去标识化 ≠ 匿名化（《个人信息保护法》第 4 条）：处理后的文本与稠密向量仍属个人信息，向量文件须与源文档同级保护；不保存反查映射表。部署要求磁盘加密（BitLocker/FileVault）并限制 backend/data/ 权限。</div>
+              </div>
+            </div>
+          </div>
+
           <div style="display:flex;gap:10px;margin-top:4px">
             <button class="primary" id="btn-save-settings" style="padding:9px 28px">保存设置</button>
           </div>
@@ -393,6 +411,14 @@
         <input id="kb-source-input" placeholder="留空表示先建空库，稍后再上传文件">
         <button class="small" id="kb-browse">浏览…</button>
       </span>
+    </label>
+    <label class="kb-field">
+      <span>去标识化策略（需先在模型设置启用总开关）</span>
+      <select id="kb-redaction-policy">
+        <option value="off">关闭（沿用现状）</option>
+        <option value="basic">基础（手机号 / 邮箱 / IPv4）</option>
+        <option value="strict">严格（含身份证 / 银行卡，机密库推荐）</option>
+      </select>
     </label>
     <div class="kb-browse" id="kb-browse-panel" style="display:none">
       <div class="kb-browse-bar">
@@ -455,6 +481,19 @@
       <li>关系类型用动词短语（「任职于」），不要用名词（「任职关系」）；</li>
       <li>拿不准就先留空——内置通用类型已经够用，看过默认效果再决定要不要定制。</li>
     </ul>
+  </div>
+</div>
+
+<div class="source-modal" id="source-modal" hidden>
+  <div class="sm-card">
+    <div class="sm-head">
+      <div>
+        <div class="sm-title" id="sm-title">定位原文</div>
+        <div class="sm-sub" id="sm-sub"></div>
+      </div>
+      <button class="small" id="sm-close">关闭</button>
+    </div>
+    <div class="sm-body" id="sm-body"></div>
   </div>
 </div>
 

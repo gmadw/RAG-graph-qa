@@ -285,9 +285,18 @@ def default_settings() -> dict:
             "candidate_k": 15,
             "graph_read_use_bm25": True,
             "rrf_weights": {"vector": 1.0, "bm25": 1.0, "graph": 1.0},
+            "abstain_min_score": None,
+        },
+        "citations": {
+            "mode": "warn",
+            "judge": "none",
+            "min_lexical_support": 0.20,
         },
         "evals": {"gate_required": True},
         "index": {"active_embed_tag": "", "pending_embed_tag": ""},
+        "sync": {"enabled": True, "interval_minutes": 15, "freshness_sla_minutes": 60},
+        "scheduler": {"enabled": True, "tick_seconds": 30},
+        "redaction": {"enabled": False},
         "provider_keys": {},
     }
     if os.environ.get("RAG_MOCK") == "1":
@@ -351,16 +360,19 @@ def _merge_defaults(saved: dict) -> dict:
 _settings_cache = None
 _settings_cache_env = None
 _settings_cache_lock = threading.RLock()
-_settings_override = threading.local()
+_settings_override = None
 
 
 def set_settings_override(cfg: dict | None):
-    """仅用于评测 candidate 配置，进程内临时生效，不改动线上 settings 表。"""
-    _settings_override.cfg = cfg
+    """仅用于评测 candidate 配置，进程级临时生效（跨线程可见），不改动线上 settings 表。"""
+    global _settings_override
+    with _settings_cache_lock:
+        _settings_override = _clone_settings(cfg) if cfg is not None else None
 
 
 def get_settings_override() -> dict | None:
-    return getattr(_settings_override, "cfg", None)
+    with _settings_cache_lock:
+        return _clone_settings(_settings_override) if _settings_override is not None else None
 
 
 _ENV_KEYS = (

@@ -138,6 +138,12 @@ def run_suite(dataset: str | Path, *, kb: int | None = None, mode: str | None = 
         )
         conn.commit()
         run_id = cur.lastrowid
+    from app import audit
+    audit.audit_event("eval.run", resource_type="eval_run", resource_id=run_id, kb_id=kb,
+                      params={"dataset": str(dataset)[:160], "mode": mode or "hybrid",
+                              "cases": len(rows), "prompt_hash": prompt_hash,
+                              "snapshot_id": snapshot_id,
+                              "recall_at_6": metrics.get("recall_at_6")})
     report = {
         "run_id": run_id, "dataset": str(dataset), "mode": mode or "hybrid",
         "no_generate": no_generate, "snapshot_id": snapshot_id,

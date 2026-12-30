@@ -3,7 +3,7 @@ import asyncio
 import re
 from pathlib import Path
 
-from . import db
+from . import db, redaction
 
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -131,8 +131,60 @@ def _detect_needs_ocr(page_texts: list, min_chars: int) -> list:
 
 
 
-async def extract_any(path: Path, cfg: dict, on_progress=None) -> tuple:
+def normalize_body(text: str) -> str:
+    """与 chunk_text 一致的归一化，保证 char_start/char_end 与入库正文逐字对齐。"""
+    s = re.sub(r"[ \t]+", " ", str(text or ""))
+    return re.sub(r"\n{3,}", "\n\n", s).strip()
 
+
+def page_spans_from_pages(page_texts: list) -> tuple[str, list]:
+    """按页拼接文本，返回 (正文, [(start, end, page_no), ...])。"""
+    parts, spans, cursor = [], [], 0
+    for i, raw in enumerate(page_texts, 1):
+        t = normalize_body(raw)
+        parts.append(t)
+        spans.append((cursor, cursor + len(t), i))
+        cursor += len(t) + 1  # "\n" 分隔符
+    return "\n".join(parts), spans
+
+
+def page_no_for_offset(page_spans: list, char_start: int) -> int | None:
+    if char_start is None or char_start < 0 or not page_spans:
+        return None
+    lo, hi = 0, len(page_spans) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        s, e, pno = page_spans[mid]
+        if char_start < s:
+            hi = mid - 1
+        elif char_start > e:
+            lo = mid + 1
+        else:
+            return pno
+    return None
+
+
+def locate_chunks(body: str, chunks: list, page_spans: list = None) -> list:
+    """顺序定位每个 chunk 在 body 中的 [char_start, char_end, page_no]。"""
+    out, cursor = [], 0
+    for c in chunks:
+        if not c:
+            out.append((-1, -1, None))
+            continue
+        pos = body.find(c, cursor)
+        if pos < 0:
+            pos = body.find(c)
+        if pos < 0:
+            out.append((-1, -1, None))
+            continue
+        end = pos + len(c)
+        out.append((pos, end, page_no_for_offset(page_spans, pos)))
+        cursor = end
+    return out
+
+
+async def extract_any_with_spans(path: Path, cfg: dict, on_progress=None) -> tuple:
+    """返回 (text, note, page_spans)；PDF 文字层/OCR 页统一带页码边界。"""
     suffix = path.suffix.lower()
     ocr_cfg = cfg.get("ocr") or {}
     ocr_on = bool(ocr_cfg.get("enabled"))
@@ -140,18 +192,16 @@ async def extract_any(path: Path, cfg: dict, on_progress=None) -> tuple:
     dpi = int(ocr_cfg.get("dpi") or 150)
     max_pages = int(ocr_cfg.get("max_pages") or 50)
 
-
     if suffix in IMAGE_SUFFIXES:
         if not ocr_on:
             raise ValueError("这是图片文件，需要文字识别（OCR）。请在「模型设置」页启用 OCR 后重试")
         from .providers import ocr_image
 
         raw = await asyncio.to_thread(path.read_bytes)
-        text = await ocr_image(_prepare_image(raw))
+        text = normalize_body(await ocr_image(_prepare_image(raw)))
         if not text.strip():
             raise ValueError("OCR 未识别到文字，图片可能过于模糊或没有文字")
-        return text, "图片 OCR"
-
+        return text, "图片 OCR", [(0, len(text), 1)]
 
     if suffix == ".pdf":
         page_texts = await asyncio.to_thread(pdf_page_texts, path)
@@ -164,29 +214,33 @@ async def extract_any(path: Path, cfg: dict, on_progress=None) -> tuple:
                     "这份 PDF 没有文字层（扫描件/图片型 PDF），无法直接提取文字。"
                     "请在「模型设置」页启用 OCR（推荐硅基流动 PaddleOCR-VL-1.5）后重新上传"
                 )
-            return "\n".join(page_texts), "PDF 文字层"
+            text, spans = page_spans_from_pages(page_texts)
+            return text, "PDF 文字层", spans
 
         target = need[:max_pages]
         skipped = len(need) - len(target)
         if not target:
-            return "\n".join(page_texts), "PDF 文字层"
+            text, spans = page_spans_from_pages(page_texts)
+            return text, "PDF 文字层", spans
 
         ocr_map, errors = await _ocr_pages(path, target, dpi, on_progress)
         parts = []
         for i, t in enumerate(page_texts):
-            if i in ocr_map:
-                parts.append(ocr_map[i])
-            else:
-                parts.append(t)
+            parts.append(ocr_map[i] if i in ocr_map else t)
+        text, spans = page_spans_from_pages(parts)
         note = f"{'扫描件' if scanned else '混合型'} PDF：OCR {len(ocr_map)}/{len(page_texts)} 页"
         if errors:
             note += f"，{len(errors)} 页失败"
         if skipped:
             note += f"，超过 max_pages 跳过 {skipped} 页"
-        return "\n".join(parts), note
+        return text, note, spans
+
+    return normalize_body(await asyncio.to_thread(extract_text, path)), "", []
 
 
-    return await asyncio.to_thread(extract_text, path), ""
+async def extract_any(path: Path, cfg: dict, on_progress=None) -> tuple:
+    text, note, _spans = await extract_any_with_spans(path, cfg, on_progress)
+    return text, note
 
 
 
@@ -262,10 +316,8 @@ async def process_document(doc_id: int, build_graph: bool = None):
         def on_progress(done, total):
             db.update_document(doc_id, stage=f"OCR 识别 {done}/{total} 页")
 
-        text, note = await extract_any(path, cfg, on_progress=on_progress)
-
-
-
+        text, note, page_spans = await extract_any_with_spans(path, cfg, on_progress=on_progress)
+        text = redaction.redact_document(text, doc.get("kb_id"))
 
         note_info = None
         body = text
@@ -274,6 +326,8 @@ async def process_document(doc_id: int, build_graph: bool = None):
 
             note_info = notes.sync_note(doc_id, path, text, body=body, source_name=doc["filename"])
 
+        body = normalize_body(body)
+        db.upsert_document_text(doc_id, body)
         chunks = chunk_text(body)
 
 
@@ -285,13 +339,18 @@ async def process_document(doc_id: int, build_graph: bool = None):
         if note_info and note_info.get("title") and not body.lstrip().startswith("#"):
             chunks[0] = f"# {note_info['title']}\n{chunks[0]}"
 
+        spans = locate_chunks(body, chunks, page_spans)
+
         db.update_document(
             doc_id, stage=f"向量化 {len(chunks)} 个分块" + (f"（{note}）" if note else "")
         )
         vectors = await embed_texts(chunks)
         import numpy as np
-        tag = config.embed_tag(cfg)
-        items = [(i, c, np.asarray(v, dtype=np.float32)) for i, (c, v) in enumerate(zip(chunks, vectors))]
+        tag = config.active_embed_tag(cfg)
+        items = [
+            (i, c, np.asarray(v, dtype=np.float32), cs, ce, pno)
+            for i, (c, v, (cs, ce, pno)) in enumerate(zip(chunks, vectors, spans))
+        ]
         db.insert_chunks(doc_id, tag, items)
         db.update_document(doc_id, status="processing", stage="向量化完成", chunk_count=len(chunks), embed_tag=tag)
 

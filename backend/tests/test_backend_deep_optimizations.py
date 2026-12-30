@@ -75,10 +75,14 @@ def test_batch_pipeline_finalizes_notes_once(kb_id, monkeypatch):
     monkeypatch.setattr(main, "_process_one", noop)
     monkeypatch.setattr(main.notes, "link_notes", lambda kb: calls.append(kb) or 0)
     monkeypatch.setattr(main.db, "note_link_stats", lambda kb: {"notes": 1})
+    from app import jobs
     d1 = db.insert_document("a.md", ".md", 1, "", kb_id=kb_id)
     d2 = db.insert_document("b.md", ".md", 1, "", kb_id=kb_id)
-    asyncio.run(main._run_batch_pipeline([d1, d2]))
-    assert calls == [kb_id], "两个文件只应触发一次全库双链重建"
+    batch_id = "batch-finalize-once"
+    jobs.enqueue("ingest", doc_id=d1, kb_id=kb_id, batch_id=batch_id)
+    jobs.enqueue("ingest", doc_id=d2, kb_id=kb_id, batch_id=batch_id)
+    jobs.drain()
+    assert calls == [kb_id], "同批次两个文件只应触发一次全库双链重建"
 
 
 

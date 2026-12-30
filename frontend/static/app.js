@@ -104,10 +104,63 @@ function renderKbSource() {
   const dir = (kb && kb.source_dir) || "";
   const box = $("#kb-source");
   const btn = $("#btn-rescan-kb");
+  const badge = $("#kb-sync-badge");
+  const text = $("#kb-sync-text");
+  const path = $("#kb-source-path");
   if (!box || !btn) return;
-  box.style.display = dir ? "" : "none";
+  box.style.display = "";
   btn.style.display = dir ? "" : "none";
-  if (dir) $("#kb-source-path").textContent = dir;
+  path.style.display = dir ? "" : "none";
+  if (dir) {
+    path.textContent = dir;
+    badge.textContent = "";
+    badge.className = "sync-badge";
+    text.textContent = "原地索引，不复制文件；目录内容变化后点「重扫目录」";
+  } else {
+    badge.textContent = "非同步库";
+    badge.className = "sync-badge muted";
+    text.textContent = "手动上传型知识库，无上游目录可自动同步";
+  }
+}
+
+async function loadSyncStatus(kbId = currentKbId) {
+  if (kbId == null) return;
+  try {
+    const st = await api(`/api/kbs/${kbId}/sync-status`);
+    if (kbId !== currentKbId || !st) return;
+    const badge = $("#kb-sync-badge");
+    const text = $("#kb-sync-text");
+    if (!badge || !text) return;
+    if (st.sync_type === "none") {
+      badge.textContent = "非同步库";
+      badge.className = "sync-badge muted";
+      text.textContent = "手动上传型知识库，无上游目录可自动同步";
+      return;
+    }
+    badge.className = "sync-badge" + (st.breached ? " breach" : "");
+    badge.textContent = st.breached ? "同步落后" : "已同步";
+    const lag = st.lag_minutes == null ? "尚未完成首次同步" : `上次同步：${st.lag_minutes} 分钟前`;
+    const s = st.stats || {};
+    const delta = (s.added || s.updated || s.removed)
+      ? `（最近：+${s.added || 0} / ~${s.updated || 0} / -${s.removed || 0}）` : "";
+    text.textContent = lag + delta + (st.last_error ? ` · 错误：${st.last_error}` : "");
+    text.title = st.last_error || "";
+  } catch (e) {}
+}
+
+async function loadIndexStatus() {
+  try {
+    const st = await api("/api/index/status");
+    const banner = $("#index-banner");
+    if (!banner) return;
+    const n = st.pending_reembed || 0;
+    if (n > 0) {
+      banner.hidden = false;
+      banner.textContent = `有 ${n} 篇文档待重新嵌入（目标 ${st.pending_embed_tag}）；检索暂用旧索引 ${st.active_embed_tag}，完成后自动切换。`;
+    } else {
+      banner.hidden = true;
+    }
+  } catch (e) {}
 }
 
 async function loadKbs(selectId = null) {
@@ -126,6 +179,7 @@ async function loadKbs(selectId = null) {
   renderKbSource();
   const tip = $("#upload-kb-name");
   if (tip) tip.textContent = kbNameOf(currentKbId);
+  loadSyncStatus();
 }
 
 function kbOptions() {
@@ -162,6 +216,7 @@ async function setKb(kbId, opts = {}) {
   renderKbSource();
   const tip = $("#upload-kb-name");
   if (tip) tip.textContent = kbNameOf(kbId);
+  loadSyncStatus();
   if ($("#view-docs").classList.contains("active")) loadDocs();
   if ($("#view-graph").classList.contains("active")) refreshGraph($("#graph-search").value.trim());
   loadKbStatus();
@@ -255,6 +310,8 @@ $("#kb-create").addEventListener("click", async () => {
   try {
     const body = { name };
     if (sourceDir) body.source_dir = sourceDir;
+    const policyEl = $("#kb-redaction-policy");
+    if (policyEl) body.redaction_policy = policyEl.value;
     const r = await api("/api/kbs", { method: "POST", body: JSON.stringify(body) });
     closeKbModal();
     await loadKbs();
@@ -583,7 +640,52 @@ function scrollChat(force = false) {
   if (force || nearBottom) box.scrollTop = box.scrollHeight;
 }
 
+function showCitationStatus(msgEl, report) {
+  if (!report || report.mode === "off") return;
+  let el = msgEl.querySelector(".citation-status");
+  if (!el) {
+    el = document.createElement("div");
+    el.className = "citation-status";
+    (msgEl.querySelector(".refs-panel") || msgEl).appendChild(el);
+  }
+  const total = report.total_claims || 0;
+  const cited = report.cited_claims || 0;
+  if (report.passed) {
+    el.className = "citation-status";
+    el.textContent = `引用校验：${cited}/${total} 通过`;
+  } else if (report.replaced) {
+    el.className = "citation-status warn";
+    el.textContent = "引用校验未通过，已替换为原文摘录";
+  } else {
+    el.className = "citation-status err";
+    el.textContent = `引用校验：${(report.invalid_refs || []).length + (report.uncited_sentences || []).length + (report.unsupported || []).length} 处未通过`;
+  }
+}
+
+async function openSourceModal(ref) {
+  const modal = $("#source-modal");
+  if (!modal || !ref || ref.chunk_id == null) return;
+  $("#sm-title").textContent = `定位原文 · ${ref.doc || ""}`;
+  $("#sm-sub").textContent = ref.page_no != null
+    ? `第 ${ref.page_no} 页 · 偏移 ${ref.char_start}–${ref.char_end}`
+    : (ref.char_start >= 0 ? `偏移 ${ref.char_start}–${ref.char_end}` : "偏移待回填");
+  $("#sm-body").textContent = "正在加载原文片段…";
+  modal.hidden = false;
+  try {
+    const d = await api(`/api/chunks/${encodeURIComponent(ref.chunk_id)}/source`);
+    const esc = (s) => escapeHtml(s || "");
+    $("#sm-title").textContent = `定位原文 · ${d.filename || ref.doc || ""}`;
+    $("#sm-body").innerHTML =
+      `<div class="sm-before">${esc((d.snippet_before || "").slice(-500))}</div>` +
+      `<div class="sm-quote">${esc(d.snippet_text)}</div>` +
+      `<div class="sm-after">${esc((d.snippet_after || "").slice(0, 500))}</div>`;
+  } catch (e) {
+    $("#sm-body").textContent = "加载失败：" + e.message;
+  }
+}
+
 function showRefs(msgEl, refs, triples = [], entities = [], searchQuery = null, web = null, extra = null) {
+  msgEl.__REFS__ = refs || [];
   const panel = msgEl.querySelector(".refs-panel");
   const webInfo = !!(web && web.enabled);
   const narrative = (extra && extra.narrative) || "";
@@ -619,6 +721,9 @@ function showRefs(msgEl, refs, triples = [], entities = [], searchQuery = null, 
           : `<span class="ref-doc">${escapeHtml(r.doc)}</span>`;
         return `<div class="ref-item" data-n="${r.n}"><span class="ref-n">${r.n}</span>
           <div>${doc}${badge}
+          ${r.page_no != null ? `<span class="ref-page">第 ${r.page_no} 页</span>` : ""}
+          ${r.char_start >= 0 ? `<span class="ref-page">偏移 ${r.char_start}–${r.char_end}</span>` : ""}
+          ${r.chunk_id != null && r.source !== "web" ? `<button class="ref-locate" data-chunk="${r.chunk_id}" type="button">定位原文</button>` : ""}
           <span class="ref-score">${r.score}</span>
           <div class="ref-text">${escapeHtml(r.text)}</div></div></div>`;
       })
@@ -728,6 +833,11 @@ async function sendQuery() {
         } else if (ev === "delta") {
           if (firstDeltaAt === null) firstDeltaAt = performance.now();
           acc += data.text;
+          queueRender();
+        } else if (ev === "citation_report") {
+          showCitationStatus(botEl, data);
+        } else if (ev === "replace") {
+          acc = data.text || "";
           queueRender();
         } else if (ev === "stats") {
           statsData = data;
@@ -895,6 +1005,7 @@ function renderChatMessages(msgs) {
   for (const m of msgs) {
     const el = appendMsg(m.role === "user" ? "user" : "bot", m.content, m.refs, m.id, m.created_at);
     if (m.role !== "user" && m.refs && m.refs.length) showRefs(el, m.refs);
+    if (m.role !== "user" && m.verification) showCitationStatus(el, m.verification);
     if (m.role !== "user" && m.stats) showUsage(el, m.stats);
   }
 }
@@ -1708,6 +1819,11 @@ async function loadSettings() {
   $("#onto-entity-types").value = onto.entity_types || "";
   $("#onto-relation-types").value = onto.relation_types || "";
   $("#onto-filter-search").checked = !!onto.filter_search;
+  const syncCfg = cfg.sync || {};
+  $("#sync-enabled").checked = syncCfg.enabled !== false && !(cfg.scheduler && cfg.scheduler.enabled === false);
+  $("#sync-interval").value = syncCfg.interval_minutes || 15;
+  $("#sync-sla").value = syncCfg.freshness_sla_minutes || 60;
+  $("#redaction-enabled").checked = !!(cfg.redaction && cfg.redaction.enabled);
 
   syncToggleFields();
 
@@ -1947,6 +2063,13 @@ async function saveSettings(showToast = true) {
       graph_hops: parseInt($("#cfg-hops").value) || 2,
       use_native_context: $("#cfg-native-context").checked,
     },
+    sync: {
+      enabled: $("#sync-enabled").checked,
+      interval_minutes: clampInt($("#sync-interval").value, 1, 1440, 15),
+      freshness_sla_minutes: clampInt($("#sync-sla").value, 1, 10080, 60),
+    },
+    scheduler: { enabled: $("#sync-enabled").checked },
+    redaction: { enabled: $("#redaction-enabled").checked },
   };
   await api("/api/settings", { method: "PUT", body: JSON.stringify(body) });
   if (showToast) {
@@ -2146,6 +2269,21 @@ async function submitAuth(path, body) {
     try { await api("/api/auth/logout", { method: "POST", skipAuthRedirect: true }); } catch (e) {}
     showAuthOverlay(false);
   });
+  const smClose = $("#sm-close");
+  if (smClose) smClose.addEventListener("click", () => { $("#source-modal").hidden = true; });
+  const sourceModal = $("#source-modal");
+  if (sourceModal) sourceModal.addEventListener("click", (e) => {
+    if (e.target === sourceModal) sourceModal.hidden = true;
+  });
+  document.addEventListener("click", (e) => {
+    const btn = e.target.closest(".ref-locate");
+    if (!btn) return;
+    const item = btn.closest(".ref-item");
+    const n = item && Number(item.dataset.n);
+    const refs = (btn.closest(".msg") && btn.closest(".msg").__REFS__) || [];
+    const ref = refs.find((r) => Number(r.n) === n);
+    if (ref) openSourceModal(ref);
+  });
 })();
 
 async function boot(force = false) {
@@ -2168,6 +2306,7 @@ async function boot(force = false) {
     toast("加载知识库失败：" + e.message, false);
   }
   loadKbStatus();
+  loadIndexStatus();
 
 
   const savedChatId = parseInt(localStorage.getItem(CHAT_ID_KEY) || "", 10);
@@ -2182,5 +2321,7 @@ async function boot(force = false) {
     loadOcrTip();
   });
   setInterval(loadKbStatus, 8000);
+  setInterval(loadIndexStatus, 15000);
+  setInterval(() => loadSyncStatus(), 60000);
 }
 boot();

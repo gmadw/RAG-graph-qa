@@ -17,13 +17,11 @@ env/
 .env
 .env.*
 !.env.example
-
-# 运行时数据（含 SQLite 数据库、用户上传文件、聊天历史、API Key 明文）
-# 必须写成 backend/data/* 才能让下面的 !.gitkeep 生效：
-# 若写成 backend/data/，Git 不会进入该目录，白名单规则会被静默忽略。
+backend/.fast/
 backend/data/*
 !backend/data/.gitkeep
-
+.qoder-input-files/
+.merkle-snapshot.json
 
 # 前端打包产物
 node_modules/

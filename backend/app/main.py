@@ -6,13 +6,13 @@ import os
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, File, BackgroundTasks, HTTPException, Request
+from fastapi import FastAPI, UploadFile, File, BackgroundTasks, HTTPException, Request, Query
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from . import db, config, config_snapshots, documents, folder_source, graph, notes, rag, auth, authz, audit
+from . import db, config, config_snapshots, documents, folder_source, graph, jobs, notes, rag, scheduler, auth, authz, audit
 from .providers import test_section, list_models, ProviderError
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -65,6 +65,18 @@ async def frontend_no_cache(request, call_next):
 
 
 @app.middleware("http")
+async def jobs_inline_drain(request, call_next):
+    """测试/同步排空模式：在响应返回前真实消费 ingestion_jobs，保持与生产同一条队列链路。"""
+    response = await call_next(request)
+    if jobs.inline_mode() and request.method != "GET":
+        try:
+            await asyncio.to_thread(jobs.drain)
+        except Exception as e:
+            print(f"[jobs] inline 排空异常：{e}", flush=True)
+    return response
+
+
+@app.middleware("http")
 async def auth_guard(request, call_next):
     """team 模式无有效凭证的 /api/* 一律 401；single 模式注入本机管理员。"""
     principal = auth.principal_from_request(request)
@@ -108,6 +120,13 @@ ALLOWED_SUFFIXES = folder_source.SUPPORTED_SUFFIXES
 @app.on_event("startup")
 def startup():
     db.init_db()
+    _register_job_handlers()
+    if not jobs.inline_mode():
+        recovered = jobs.recover()
+        if recovered:
+            print(f"[jobs] 启动恢复：已重新入队 {recovered} 篇未完成任务", flush=True)
+    jobs.start_worker()
+    scheduler.start()
     setup_token = auth.ensure_setup_token()
     if setup_token:
         print("\n" + "=" * 62)
@@ -116,6 +135,11 @@ def startup():
         print("  请调用 POST /api/auth/setup 提交 setup_token + username + password")
         print("=" * 62 + "\n", flush=True)
 
+
+@app.on_event("shutdown")
+def shutdown():
+    scheduler.stop()
+    jobs.stop_worker()
 
 
 
@@ -265,7 +289,9 @@ def auth_login(body: LoginIn, request: Request):
 @app.post("/api/auth/logout")
 def auth_logout(request: Request):
     raw = request.cookies.get(auth.SESSION_COOKIE)
+    p = _principal(request)
     auth.revoke_session(raw)
+    audit.audit_event("auth.logout", actor=p, tool=request.url.path)
     resp = JSONResponse({"ok": True})
     resp.delete_cookie(auth.SESSION_COOKIE, path="/")
     return resp
@@ -298,17 +324,104 @@ def health():
         "SELECT COUNT(*) c FROM audit_log WHERE action='rerank.failed' AND ts>?",
         (time.time() - 300,),
     ).fetchone()["c"]
+    job_counts = jobs.counts()
     return {
         "version": app.version,
         "auth_mode": auth.auth_mode(),
         "db": {"ok": True, "wal": wal, "user_version": db.SCHEMA_VERSION},
+        "jobs": {
+            "mode": "inline" if jobs.inline_mode() else "worker",
+            "pending": job_counts["pending"] + job_counts["running"],
+            "failed": job_counts["error"],
+            "counts": job_counts,
+        },
         "audit": {
             "chain_ok": chain["ok"], "checked": chain["checked"],
             "first_bad_id": chain["first_bad_id"], "last_ts": last,
         },
         "degraded": {"rerank_failed_5m": rerank_fails},
+        "sync_breaches": scheduler.sync_breaches(),
         "setup_required": auth.auth_mode() == "team" and auth.user_count() == 0,
     }
+
+
+@app.get("/api/jobs")
+def list_jobs(status: str | None = None, limit: int = 50, request: Request = None):
+    if _principal(request).auth_mode == "team":
+        authz.require_admin(_principal(request))
+    return {"counts": jobs.counts(), "jobs": jobs.list_jobs(limit=limit, status=status),
+            "handlers": list(jobs.handlers())}
+
+
+@app.get("/api/index/status")
+def index_status(request: Request = None):
+    cfg = config.get_settings()
+    pending = db.get_conn().execute(
+        "SELECT COUNT(*) c FROM ingestion_jobs WHERE kind='reembed' AND status IN ('pending','running')"
+    ).fetchone()["c"]
+    return {
+        "active_embed_tag": config.active_embed_tag(cfg),
+        "configured_embed_tag": config.embed_tag(cfg),
+        "pending_embed_tag": str(db.get_setting("index.pending_embed_tag") or ""),
+        "pending_reembed": pending,
+    }
+
+
+def _audit_ts(value: str | None):
+    if value is None or not str(value).strip():
+        return None
+    raw = str(value).strip()
+    try:
+        return float(raw)
+    except ValueError:
+        try:
+            import datetime
+            return datetime.datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            raise HTTPException(400, "时间参数须为 Unix 秒或 ISO 时间")
+
+
+@app.get("/api/audit")
+def query_audit(request: Request, from_: str | None = Query(None, alias="from"), to: str | None = None,
+                actor: str | None = None, action: str | None = None,
+                decision: str | None = None, trace_id: str | None = None,
+                page: int = 1, page_size: int = 50):
+    authz.require_admin(_principal(request))
+    return audit.query_events(
+        ts_from=_audit_ts(from_), ts_to=_audit_ts(to),
+        actor=actor, action=action, decision=decision, trace_id=trace_id,
+        page=page, page_size=page_size,
+    )
+
+
+@app.get("/api/audit/verify")
+def verify_audit_api(request: Request):
+    authz.require_admin(_principal(request))
+    report = audit.coverage_report()
+    return {"ok": audit.verify_chain()["ok"] and report["ok"], **report}
+
+
+@app.get("/api/audit/export")
+def export_audit_api(month: str, request: Request):
+    p = _principal(request)
+    authz.require_admin(p)
+    try:
+        path, count = audit.export_month_jsonl(month, actor=p)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return FileResponse(path, media_type="application/x-ndjson",
+                        filename=f"audit-{month}.jsonl",
+                        headers={"X-Audit-Count": str(count)})
+
+
+@app.post("/api/audit/archive")
+def archive_audit_api(month: str, request: Request):
+    p = _principal(request)
+    authz.require_admin(p)
+    try:
+        return audit.archive_month(month, actor=p)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.get("/api/users")
@@ -481,6 +594,10 @@ class SettingsIn(BaseModel):
     ontology: dict | None = None
     auth: dict | None = None
     security: dict | None = None
+    audit: dict | None = None
+    sync: dict | None = None
+    scheduler: dict | None = None
+    redaction: dict | None = None
 
 
 @app.put("/api/settings")
@@ -507,6 +624,21 @@ def put_settings(cfg: SettingsIn, request: Request):
                               params={"policy_version": str(sec_cfg["policy_version"])[:40]})
         else:
             raise HTTPException(400, "security 设置仅支持 policy_version")
+    audit_cfg = data.pop("audit", None)
+    if audit_cfg is not None:
+        if "retention_days" in audit_cfg:
+            try:
+                days = int(audit_cfg["retention_days"])
+            except (TypeError, ValueError):
+                raise HTTPException(400, "audit.retention_days 须为整数")
+            if days < 180:
+                raise HTTPException(400, "日志留存不得低于 180 天")
+            old_days = audit.retention_days()
+            db.set_setting("audit.retention_days", days)
+            audit.audit_event("audit.retention.update", actor=p,
+                              params={"before": old_days, "after": days})
+        else:
+            raise HTTPException(400, "audit 设置仅支持 retention_days")
     before = config.get_settings()
     gating = bool(data) and config_snapshots.gating_active() and config_snapshots.golden_dataset_path().is_file()
     if gating:
@@ -571,6 +703,7 @@ class KbIn(BaseModel):
     description: str | None = None
 
     source_dir: str | None = None
+    redaction_policy: str | None = None
 
 
 @app.get("/api/kbs")
@@ -580,7 +713,7 @@ def list_kbs(request: Request):
 
 
 @app.post("/api/kbs")
-async def create_kb(body: KbIn, background: BackgroundTasks, request: Request):
+async def create_kb(body: KbIn, request: Request):
     authz.require_admin(_principal(request))
     name = (body.name or "").strip()
     if not name:
@@ -593,15 +726,28 @@ async def create_kb(body: KbIn, background: BackgroundTasks, request: Request):
             source_dir = str(folder_source.normalize_dir(body.source_dir))
         except ValueError as e:
             raise HTTPException(400, str(e))
-    kb_id = db.create_kb(name, body.description or "", source_dir)
+    from . import redaction
+    policy = redaction.normalize_policy(body.redaction_policy or "off")
+    if body.redaction_policy and policy != str(body.redaction_policy).lower():
+        raise HTTPException(400, "redaction_policy 须为 off/basic/strict")
+    kb_id = db.create_kb(name, body.description or "", source_dir, redaction_policy=policy)
+    audit.audit_event("kb.create", actor=_principal(request), tool=request.url.path,
+                      resource_type="knowledge_base", resource_id=kb_id, kb_id=kb_id,
+                      params={"name": name, "source_dir": bool(source_dir),
+                              "redaction_policy": policy})
     if not source_dir:
         return {"ok": True, "id": kb_id}
     try:
-        result = await asyncio.to_thread(folder_source.sync_kb, kb_id)
+        result = await asyncio.to_thread(folder_source.sync_kb, kb_id,
+                                         trigger="manual_scan", actor=_principal(request) if request else None)
     except (ValueError, OSError) as e:
 
         return {"ok": True, "id": kb_id, "source_dir": source_dir, "scan_error": str(e)}
-    background.add_task(_run_folder_pipeline, kb_id, result.pop("process_ids"))
+    batch_id = audit.new_trace_id()
+    for doc_id in result.pop("process_ids"):
+        jobs.enqueue("ingest", doc_id=doc_id, kb_id=kb_id,
+                     payload={"trigger": "folder_create"}, actor=_principal(request),
+                     batch_id=batch_id)
     return {"ok": True, "id": kb_id, "scan": result}
 
 
@@ -615,7 +761,19 @@ def update_kb(kb_id: int, body: KbIn, request: Request):
         raise HTTPException(400, "知识库名称不能为空")
     if len(name) > 60:
         raise HTTPException(400, "知识库名称过长（最多 60 字）")
-    db.rename_kb(kb_id, name, body.description)
+    from . import redaction
+    policy = None
+    if body.redaction_policy is not None:
+        policy = redaction.normalize_policy(body.redaction_policy)
+        if policy != str(body.redaction_policy).lower():
+            raise HTTPException(400, "redaction_policy 须为 off/basic/strict")
+    before = db.get_kb(kb_id)
+    db.rename_kb(kb_id, name, body.description, redaction_policy=policy)
+    after = db.get_kb(kb_id)
+    audit.audit_event("kb.update", actor=_principal(request), tool=request.url.path,
+                      resource_type="knowledge_base", resource_id=kb_id, kb_id=kb_id,
+                      params={"before": {k: before.get(k) for k in ("name", "description", "redaction_policy")},
+                              "after": {k: after.get(k) for k in ("name", "description", "redaction_policy")}})
     return {"ok": True}
 
 
@@ -636,19 +794,37 @@ def delete_kb(kb_id: int, request: Request):
 
 
 @app.post("/api/kbs/{kb_id}/source/scan")
-async def scan_kb_source(kb_id: int, background: BackgroundTasks, request: Request):
+async def scan_kb_source(kb_id: int, request: Request):
 
     _write_kb(request, kb_id)
     if not db.kb_exists(kb_id):
         raise HTTPException(404, "知识库不存在")
     try:
-
-        async with _pipeline_lock:
-            result = await asyncio.to_thread(folder_source.sync_kb, kb_id)
+        result = await asyncio.to_thread(folder_source.sync_kb, kb_id,
+                                         trigger="manual_scan", actor=_principal(request) if request else None)
     except (ValueError, OSError) as e:
         raise HTTPException(400, str(e))
-    background.add_task(_run_folder_pipeline, kb_id, result.pop("process_ids"))
+    batch_id = audit.new_trace_id()
+    for doc_id in result.pop("process_ids"):
+        jobs.enqueue("ingest", doc_id=doc_id, kb_id=kb_id,
+                     payload={"trigger": "manual_scan"}, actor=_principal(request),
+                     batch_id=batch_id)
     return {"ok": True, **result}
+
+
+@app.get("/api/kbs/{kb_id}/sync-status")
+def kb_sync_status(kb_id: int, request: Request = None):
+    _kb_scope(request, kb_id)
+    st = scheduler.status(kb_id)
+    if st is None:
+        raise HTTPException(404, "知识库不存在或无权访问")
+    return st
+
+
+@app.get("/api/sync/status")
+def all_sync_status(request: Request = None):
+    scope = _scope(request)
+    return [s for s in scheduler.all_status() if s["kb_id"] in scope.kb_ids]
 
 
 @app.get("/api/fs/dirs")
@@ -728,7 +904,7 @@ MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 
 @app.post("/api/documents/upload")
 async def upload(files: list[UploadFile] = File(...), kb_id: int | None = None,
-                 background: BackgroundTasks = None, request: Request = None):
+                 request: Request = None):
     p = _principal(request) if request is not None else authz.Principal.single()
     if len(files) > MAX_UPLOAD_FILES:
         raise HTTPException(413, f"单次最多上传 {MAX_UPLOAD_FILES} 个文件，请分批导入")
@@ -809,52 +985,20 @@ async def upload(files: list[UploadFile] = File(...), kb_id: int | None = None,
             continue
         db.update_document(doc_id, size=size, content_hash=content_hash)
         saved_ids.append(doc_id)
-    if saved_ids:
-
-
-        background.add_task(_run_batch_pipeline, saved_ids)
+    batch_id = audit.new_trace_id()
+    for doc_id in saved_ids:
+        jobs.enqueue("ingest", doc_id=doc_id, kb_id=kb_id,
+                     payload={"trigger": "upload"}, actor=p, batch_id=batch_id)
+    audit.audit_event("doc.upload", actor=p, tool=request.url.path if request else "/api/documents/upload",
+                      kb_id=kb_id, resource_type="document", resource_id=saved_ids[0] if saved_ids else "",
+                      params={"files": len(saved_ids), "skipped": len(skipped),
+                              "rejected": len(rejected), "names": [x[1] for x in prepared][:20]})
     return {"ok": True, "doc_ids": saved_ids, "skipped": skipped, "rejected": rejected}
-
-
-async def _run_pipeline(doc_id: int):
-
-    async with _pipeline_lock:
-        await _process_one(doc_id)
-        kb_id = (db.get_document(doc_id) or {}).get("kb_id")
-        await _finalize_kb_notes(kb_id)
 
 
 async def _process_one(doc_id: int):
     await documents.process_document(doc_id)
     await _post_graph_tasks(doc_id, kb_finalize=False)
-
-
-async def _run_batch_pipeline(doc_ids: list[int]):
-
-    async with _pipeline_lock:
-        kb_ids = set()
-        for doc_id in doc_ids:
-            d = db.get_document(doc_id) or {}
-            if d.get("kb_id") is not None:
-                kb_ids.add(d["kb_id"])
-            try:
-                await _process_one(doc_id)
-            except Exception as e:
-
-                print(f"[pipeline] 文档#{doc_id} 处理失败（已忽略）：{e}")
-        for kb_id in kb_ids:
-            await _finalize_kb_notes(kb_id)
-
-
-async def _run_folder_pipeline(kb_id: int, doc_ids: list[int]):
-
-    async with _pipeline_lock:
-        for doc_id in doc_ids:
-            try:
-                await _process_one(doc_id)
-            except Exception as e:
-                print(f"[folder] 文档#{doc_id} 处理失败（已忽略）：{e}")
-        await _finalize_kb_notes(kb_id)
 
 
 async def _finalize_kb_notes(kb_id):
@@ -888,7 +1032,29 @@ async def _post_graph_tasks(doc_id: int, *, kb_finalize: bool = True):
         await _finalize_kb_notes(kb_id)
 
 
-_pipeline_lock = asyncio.Lock()
+@app.get("/api/chunks/{chunk_id}/source")
+def chunk_source(chunk_id: int, request: Request):
+    s = _scope(request)
+    c = db.get_chunk(chunk_id)
+    if not c or not db.doc_visible(c.get("doc_id"), s):
+        raise HTTPException(404, "分块不存在或无权访问")
+    doc = db.get_document(c["doc_id"])
+    body = (db.get_document_text(c["doc_id"]) or {}).get("text") or ""
+    text = c.get("text") or ""
+    cs, ce = int(c.get("char_start") if c.get("char_start") is not None else -1), \
+             int(c.get("char_end") if c.get("char_end") is not None else -1)
+    if body and cs >= 0 and ce > cs and body[cs:ce] == text:
+        before, after = body[max(0, cs - 500):cs], body[ce:ce + 500]
+    else:
+        before, after, cs, ce = "", "", -1, -1
+    return {
+        "doc_id": c["doc_id"],
+        "filename": doc["filename"] if doc else "",
+        "page_no": c.get("page_no"),
+        "char_start": cs, "char_end": ce,
+        "quote_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "snippet_before": before, "snippet_text": text, "snippet_after": after,
+    }
 
 
 class DocSensitivityIn(BaseModel):
@@ -919,7 +1085,7 @@ def patch_doc_sensitivity(doc_id: int, body: DocSensitivityIn, request: Request)
     old = int(doc.get("sensitivity") or 0)
     db.update_document(doc_id, sensitivity=body.sensitivity)
     authz.invalidate_acl()
-    audit.audit_event("document.sensitivity.update", actor=p, resource_type="document",
+    audit.audit_event("doc.sensitivity.update", actor=p, resource_type="document",
                       resource_id=doc_id, kb_id=doc.get("kb_id"),
                       params={"before": old, "after": body.sensitivity})
     return {"ok": True, "sensitivity": body.sensitivity}
@@ -927,13 +1093,16 @@ def patch_doc_sensitivity(doc_id: int, body: DocSensitivityIn, request: Request)
 
 @app.delete("/api/documents/{doc_id}")
 def del_doc(doc_id: int, request: Request):
-    _doc_for_write(request, doc_id)
+    doc = _doc_for_write(request, doc_id)
     db.delete_document(doc_id)
+    audit.audit_event("doc.delete", actor=_principal(request), tool=request.url.path,
+                      resource_type="document", resource_id=doc_id, kb_id=doc.get("kb_id"),
+                      params={"trigger": "manual", "filename": doc.get("filename") or ""})
     return {"ok": True}
 
 
 @app.post("/api/documents/{doc_id}/reprocess")
-async def reprocess_doc(doc_id: int, background: BackgroundTasks, request: Request):
+async def reprocess_doc(doc_id: int, request: Request):
 
     doc = _doc_for_write(request, doc_id)
     path = db.resolve_document_path(doc)
@@ -942,32 +1111,108 @@ async def reprocess_doc(doc_id: int, background: BackgroundTasks, request: Reque
             raise HTTPException(400, "原文件已不在文件夹原位，请重新扫描或检查该目录")
         raise HTTPException(400, "原始文件已丢失，请重新上传")
     db.reset_document_for_reprocess(doc_id)
-    background.add_task(_run_pipeline, doc_id)
-    return {"ok": True}
+    job_id = jobs.enqueue("reprocess", doc_id=doc_id, kb_id=doc.get("kb_id"),
+                          payload={"trigger": "manual_reprocess"}, actor=_principal(request))
+    audit.audit_event("doc.reprocess", actor=_principal(request), tool=request.url.path,
+                      resource_type="document", resource_id=doc_id, kb_id=doc.get("kb_id"),
+                      params={"job_id": job_id, "trigger": "manual"})
+    return {"ok": True, "job_id": job_id}
 
 
 @app.post("/api/documents/{doc_id}/graph")
-async def rebuild_graph(doc_id: int, background: BackgroundTasks, request: Request):
+async def rebuild_graph(doc_id: int, request: Request):
     doc = _doc_for_write(request, doc_id)
     if doc["status"] != "done":
         raise HTTPException(400, "文档尚未处理完成，无法构建图谱")
     db.update_document(doc_id, status="processing", stage="构建知识图谱", error="")
-    background.add_task(_run_graph_build, doc_id)
-    return {"ok": True}
+    job_id = jobs.enqueue("graph", doc_id=doc_id, kb_id=doc.get("kb_id"),
+                          payload={"trigger": "manual_graph"}, actor=_principal(request))
+    audit.audit_event("doc.graph_rebuild", actor=_principal(request), tool=request.url.path,
+                      resource_type="document", resource_id=doc_id, kb_id=doc.get("kb_id"),
+                      params={"job_id": job_id, "trigger": "manual"})
+    return {"ok": True, "job_id": job_id}
 
 
-async def _run_graph_build(doc_id: int):
-    async with _pipeline_lock:
-        try:
-            count = await graph.build_graph_for_doc(doc_id, force=True)
-            await _post_graph_tasks(doc_id)
+async def _job_ingest(job: dict) -> dict:
+    doc_id = job.get("doc_id")
+    if doc_id is None:
+        return {"skipped": True}
+    await _process_one(doc_id)
+    kb_id = (db.get_document(doc_id) or {}).get("kb_id")
+    batch_id = job.get("batch_id") or ""
+    if batch_id:
+        remaining = db.get_conn().execute(
+            "SELECT COUNT(*) c FROM ingestion_jobs WHERE batch_id=? AND kb_id IS ? "
+            "AND status IN ('pending','running') AND id!=?",
+            (batch_id, kb_id, job["id"]),
+        ).fetchone()["c"]
+        if remaining:
+            return {"doc_id": doc_id, "finalized": False}
+    await _finalize_kb_notes(kb_id)
+    return {"doc_id": doc_id, "finalized": True}
 
-            db.update_document(doc_id, status="done", stage="", error="", triple_count=count)
-        except Exception as e:
-            db.update_document(doc_id, status="done", error=f"图谱构建失败：{e}")
+
+async def _job_graph(job: dict) -> dict:
+    doc_id = job.get("doc_id")
+    if doc_id is None:
+        return {"skipped": True}
+    count = await graph.build_graph_for_doc(doc_id, force=True)
+    await _post_graph_tasks(doc_id, kb_finalize=False)
+    db.update_document(doc_id, status="done", stage="", error="", triple_count=count)
+    await _finalize_kb_notes((db.get_document(doc_id) or {}).get("kb_id"))
+    return {"doc_id": doc_id, "triples": count}
 
 
+def _job_relink(job: dict) -> dict:
+    payload = json.loads(job.get("payload") or "{}")
+    targets = payload.get("kb_ids") if "kb_ids" in payload else [payload.get("kb_id")]
+    total = {"backfilled": 0, "resolved": 0, "edges": 0}
+    for kid in targets:
+        total["backfilled"] += notes.backfill_notes(kid)
+        total["resolved"] += db.resolve_note_links(kid)
+        total["edges"] += notes.link_notes(kid)
+    return total
 
+
+async def _job_reembed(job: dict) -> dict:
+    import numpy as np
+    from . import providers
+
+    doc_id = job.get("doc_id")
+    payload = json.loads(job.get("payload") or "{}")
+    tag = str(payload.get("embed_tag") or "").strip()
+    if not tag:
+        raise ValueError("reembed 任务缺少 embed_tag")
+    rows = db.get_conn().execute(
+        "SELECT id, text FROM chunks WHERE doc_id=? ORDER BY chunk_index", (doc_id,)
+    ).fetchall()
+    if not rows:
+        return {"chunks": 0, "embed_tag": tag}
+    vectors = await providers.embed_texts([r["text"] or "" for r in rows])
+    if len(vectors) != len(rows):
+        raise RuntimeError("reembed 返回的向量数量与分块数不一致")
+    with db.write_lock:
+        conn = db.get_conn()
+        conn.executemany(
+            "UPDATE chunks SET vector=?, embed_tag=? WHERE id=?",
+            [(np.asarray(v, dtype=np.float32).tobytes(), tag, r["id"])
+             for r, v in zip(rows, vectors)],
+        )
+        conn.execute("UPDATE documents SET embed_tag=? WHERE id=?", (tag, doc_id))
+        conn.commit()
+    db.invalidate_search_cache()
+    return {"chunks": len(rows), "embed_tag": tag}
+
+
+def _register_job_handlers():
+    jobs.register_handler("ingest", _job_ingest)
+    jobs.register_handler("reprocess", _job_ingest)
+    jobs.register_handler("graph", _job_graph)
+    jobs.register_handler("relink", _job_relink)
+    jobs.register_handler("reembed", _job_reembed)
+
+
+_register_job_handlers()
 
 @app.get("/api/graph")
 def get_graph(limit: int = 300, q: str = "", kb_id: int | None = None, request: Request = None):
@@ -1047,12 +1292,20 @@ def relink_notes(body: RelinkIn, request: Request):
                    if authz.can_write_kb(p, kid)]
     else:
         targets = [None]
-    total = {"backfilled": 0, "resolved": 0, "edges": 0}
-    for kid in targets:
-        total["backfilled"] += notes.backfill_notes(kid)
-        total["resolved"] += db.resolve_note_links(kid)
-        total["edges"] += notes.link_notes(kid)
-    return {"ok": True, **total, "stats": db.note_link_stats(body.kb_id)}
+    job_ids = [
+        jobs.enqueue("relink", kb_id=kid, payload={"kb_ids": [kid]},
+                     actor=p, replace_pending=False)
+        for kid in targets
+    ]
+    if jobs.inline_mode():
+        jobs.drain()
+        total = {"backfilled": 0, "resolved": 0, "edges": 0}
+        for jid in job_ids:
+            res = jobs.last_result(jid) or {}
+            for k in total:
+                total[k] += int(res.get(k) or 0)
+        return {"ok": True, **total, "stats": db.note_link_stats(body.kb_id)}
+    return {"ok": True, "job_ids": job_ids, "stats": db.note_link_stats(body.kb_id)}
 
 
 @app.get("/api/graph/entity/{entity_id}")
@@ -1119,7 +1372,8 @@ async def chat(body: ChatIn, request: Request = None):
     _DONE = object()
 
     async def produce():
-        answer_parts, refs, stats, msg_id = [], [], None, None
+        from . import citations
+        answer_parts, refs, stats, msg_id, citation_report = [], [], None, None, None
         try:
             async for ev in rag.answer_stream_events(
                 query, history, mode_override=body.mode, scope=scope, web=bool(body.web),
@@ -1132,6 +1386,10 @@ async def chat(body: ChatIn, request: Request = None):
                     stats = ev["data"]
                 elif ev["event"] == "delta":
                     answer_parts.append(ev["data"]["text"])
+                elif ev["event"] == "replace":
+                    answer_parts = [ev["data"]["text"]]
+                elif ev["event"] == "citation_report":
+                    citation_report = ev["data"]
         except Exception as e:
             await queue.put({"event": "error", "data": {"message": str(e)[:300]}})
         finally:
@@ -1140,6 +1398,19 @@ async def chat(body: ChatIn, request: Request = None):
                 text = "".join(answer_parts)
                 if text.strip():
                     msg_id = db.add_message(body.chat_id, "assistant", text, refs, stats=stats)
+                    if citation_report is not None:
+                        citations.store_verification(msg_id, citation_report)
+                        if citation_report.get("replaced"):
+                            audit.audit_event(
+                                "citation.replace", actor=p, resource_type="message",
+                                resource_id=msg_id, kb_id=kb_id,
+                                params={
+                                    "mode": citation_report.get("mode"),
+                                    "invalid_refs": len(citation_report.get("invalid_refs") or []),
+                                    "uncited": len(citation_report.get("uncited_sentences") or []),
+                                    "unsupported": len(citation_report.get("unsupported") or []),
+                                },
+                            )
                 else:
                     msg_id = db.add_message(
                         body.chat_id, "assistant",
@@ -1147,6 +1418,24 @@ async def chat(body: ChatIn, request: Request = None):
                     )
             except Exception:
                 pass
+            audit.audit_event(
+                "chat.ask", actor=p, tool=request.url.path if request else "/api/chat",
+                resource_type="chat", resource_id=body.chat_id, kb_id=kb_id,
+                params={
+                    "query_sha256": hashlib.sha256(query.encode("utf-8")).hexdigest()[:16],
+                    "query_chars": len(query),
+                    "mode": body.mode or (config.get_settings().get("retrieval") or {}).get("mode", "hybrid"),
+                    "refs": len(refs),
+                    "web": bool(body.web),
+                    "message_id": msg_id,
+                    "verification": (
+                        {"mode": citation_report.get("mode"),
+                         "passed": citation_report.get("passed"),
+                         "replaced": bool(citation_report.get("replaced"))}
+                        if citation_report else None
+                    ),
+                },
+            )
             await queue.put({"event": "end", "data": {
                 "chat_id": body.chat_id, "message_id": msg_id, "kb_id": kb_id}})
             await queue.put(_DONE)
@@ -1212,7 +1501,14 @@ async def feedback(body: FeedbackIn, request: Request):
 @app.get("/api/chats/{chat_id}/messages")
 def chat_messages(chat_id: int, request: Request):
     _chat_accessible(request, chat_id)
-    return db.get_messages(chat_id)
+    from . import citations
+    msgs = db.get_messages(chat_id)
+    for m in msgs:
+        if m.get("role") == "assistant" and m.get("id"):
+            v = citations.verification_for_message(m["id"])
+            if v is not None:
+                m["verification"] = v
+    return msgs
 
 
 @app.delete("/api/chats/{chat_id}")
@@ -1233,13 +1529,26 @@ class RetrieveIn(BaseModel):
 
 @app.post("/api/retrieve-preview")
 async def retrieve_preview(body: RetrieveIn, request: Request):
+    scope = _kb_scope(request, body.kb_id)
     try:
         chunks, gctx, _aux, web_ctx = await rag.retrieve(
-            body.query, mode_override=body.mode, scope=_kb_scope(request, body.kb_id),
+            body.query, mode_override=body.mode, scope=scope,
             web=bool(body.web)
         )
     except ProviderError as e:
+        audit.audit_event("retrieve.preview", actor=_principal(request), tool=request.url.path,
+                          decision="deny", result="error", error=str(e)[:500],
+                          params={"query_sha256": hashlib.sha256(
+                              (body.query or "").encode("utf-8")).hexdigest()[:16],
+                                  "mode": body.mode})
         return JSONResponse({"error": str(e)}, status_code=502)
+    audit.audit_event(
+        "retrieve.preview", actor=_principal(request), tool=request.url.path,
+        resource_type="knowledge_base", resource_id=body.kb_id or "", kb_id=body.kb_id,
+        params={"query_sha256": hashlib.sha256((body.query or "").encode("utf-8")).hexdigest()[:16],
+                "query_chars": len(body.query or ""), "mode": body.mode or "hybrid",
+                "chunks": len(chunks), "web": bool(body.web)},
+    )
     return {
         "chunks": [
             {
