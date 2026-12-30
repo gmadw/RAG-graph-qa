@@ -374,9 +374,9 @@ def _titles_of(doc_ids) -> dict:
     return {d: (db.get_note_meta(d) or {}).get("title", "") for d in doc_ids}
 
 
-def backlink_context(doc_id: int, limit: int = 5) -> str:
+def backlink_context(doc_id: int, limit: int = 5, scope=None) -> str:
 
-    rows = db.note_backlinks(doc_id, limit=limit)
+    rows = db.note_backlinks(doc_id, limit=limit, scope=scope)
     if not rows:
         return ""
     lines = []
@@ -390,8 +390,12 @@ def backlink_context(doc_id: int, limit: int = 5) -> str:
     return "【反向链接：引用本笔记的其他笔记】\n" + "\n".join(lines)
 
 
-def note_context(doc_id: int, backlink_limit: int = 5) -> str:
+def note_context(doc_id: int, backlink_limit: int = 5, scope=None) -> str:
 
+    from . import authz
+    s = authz.resolve_scope(scope)
+    if not db.doc_visible(doc_id, s):
+        return ""
     meta = db.get_note_meta(doc_id)
     if not meta or not meta.get("title"):
         return ""
@@ -400,7 +404,7 @@ def note_context(doc_id: int, backlink_limit: int = 5) -> str:
         parts.append("别名：" + "、".join(meta["aliases"]))
     if meta.get("tags"):
         parts.append("标签：" + "、".join("#" + t for t in meta["tags"]))
-    outs = [o for o in db.note_outlinks(doc_id, limit=20) if o.get("dst_doc_id")]
+    outs = [o for o in db.note_outlinks(doc_id, limit=20, scope=s) if o.get("dst_doc_id")]
     if outs:
 
         titles, seen = [], set()
@@ -410,29 +414,33 @@ def note_context(doc_id: int, backlink_limit: int = 5) -> str:
                 seen.add(t)
                 titles.append(f"《{t}》")
         parts.append("本文链接到：" + "、".join(titles))
-    blk = backlink_context(doc_id, limit=backlink_limit)
+    blk = backlink_context(doc_id, limit=backlink_limit, scope=s)
     if blk:
         parts.append(blk)
     return "\n".join(parts)
 
 
-def context_for_chunks(chunks, kb_id: int = None, max_notes: int = 3) -> str:
+def context_for_chunks(chunks, kb_id: int = None, max_notes: int = 3, scope=None) -> str:
 
+    from . import authz
+    s = authz.narrow_scope(scope, kb_id)
     doc_ids = []
     for c in chunks or []:
         did = c.get("doc_id")
-        if did and did not in doc_ids:
+        if did and did not in doc_ids and db.doc_visible(did, s):
             doc_ids.append(did)
         if len(doc_ids) >= max_notes:
             break
-    blocks = [note_context(d, backlink_limit=4) for d in doc_ids]
+    blocks = [note_context(d, backlink_limit=4, scope=s) for d in doc_ids]
     return "\n\n".join(b for b in blocks if b)[:2500]
 
 
-def graph_notes_summary(kb_id: int = None, limit: int = 12) -> str:
+def graph_notes_summary(kb_id: int = None, limit: int = 12, scope=None) -> str:
 
-    notes = db.notes_in_kb(kb_id)[:limit]
-    stats = db.note_link_stats(kb_id)
+    from . import authz
+    s = authz.narrow_scope(scope, kb_id)
+    notes = db.notes_in_kb(scope=s)[:limit]
+    stats = db.note_link_stats(scope=s)
     if not stats["notes"]:
         return ""
     lines = [
@@ -443,7 +451,7 @@ def graph_notes_summary(kb_id: int = None, limit: int = 12) -> str:
         lines.append("连接度最高的笔记：")
         for n in hubs:
             lines.append(f"- 《{n['title']}》入链 {n['inlinks']} / 出链 {n['outlinks']}")
-    unresolved = db.unresolved_links(kb_id, limit=6)
+    unresolved = db.unresolved_links(scope=s, limit=6)
     if unresolved:
         lines.append("尚未创建的链接目标（知识缺口）：" + "、".join(
             f"《{u['dst_title']}》" for u in unresolved

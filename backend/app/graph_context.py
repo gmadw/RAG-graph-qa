@@ -24,10 +24,14 @@ def _load_entities(ids) -> dict:
     return {r["id"]: dict(r) for r in rows}
 
 
-def _fetch_subgraph(seed_ids, kb_id, hops: int):
+def _fetch_subgraph(seed_ids, scope, hops: int):
 
+    from . import authz
+    s = authz.resolve_scope(scope)
+    if not s.kb_ids or not seed_ids:
+        return [], set()
     conn = db.get_conn()
-    kb_sub = "(SELECT id FROM documents WHERE kb_id=?)"
+    rjoin, cond, params = authz.relation_join_sql(s, "r", "d")
     frontier = set(seed_ids)
     visited = set(seed_ids)
     edges, node_ids = [], set(seed_ids)
@@ -35,15 +39,13 @@ def _fetch_subgraph(seed_ids, kb_id, hops: int):
         if not frontier:
             break
         marks = ",".join("?" * len(frontier))
-        args = tuple(frontier) * 2
-        sql = (
-            f"SELECT head_id,tail_id,relation,chunk_id,kind,inferred FROM relations "
-            f"WHERE (head_id IN ({marks}) OR tail_id IN ({marks}))"
-        )
-        if kb_id is not None:
-            sql += f" AND doc_id IN {kb_sub}"
-            args = args + (kb_id,)
-        rows = conn.execute(sql + " LIMIT 1200", args).fetchall()
+        args = tuple(frontier) * 2 + tuple(params)
+        rows = conn.execute(
+            f"SELECT r.head_id,r.tail_id,r.relation,r.chunk_id,r.kind,r.inferred "
+            f"FROM relations r {rjoin} "
+            f"WHERE (r.head_id IN ({marks}) OR r.tail_id IN ({marks})) AND {cond} LIMIT 1200",
+            args,
+        ).fetchall()
         next_frontier = set()
         for r in rows:
             edges.append(dict(r))
@@ -180,44 +182,51 @@ def _render(seed_names, cards, paths, communities, note_block, stats) -> str:
     return text[:MAX_NARRATIVE_CHARS]
 
 
-def _fallback_seeds(query: str, kb_id):
+def _fallback_seeds(query: str, scope):
 
     hits = []
     for kw in [query.strip()[:20]]:
         if kw:
-            hits.extend(db.search_entities(kw, limit=8))
+            hits.extend(db.search_entities(kw, limit=8, scope=scope))
     uniq = {}
     for h in hits:
         uniq[h["id"]] = h
-    if kb_id is not None:
-        in_kb = db.entity_ids_in_kb(kb_id)
-        uniq = {k: v for k, v in uniq.items() if k in in_kb}
     return list(uniq.values())
 
 
 async def read_graph(query: str = "", kb_id: int = None, hops: int = 2,
-                     max_chunks: int = 6) -> dict:
+                     max_chunks: int = 6, scope=None) -> dict:
 
+    from . import authz
+    s = authz.narrow_scope(scope, kb_id)
+    empty = {
+        "chunks": [], "triples": [], "entities": [], "paths": [],
+        "communities": [], "cards": [], "narrative": "",
+        "stats": {"entities": 0, "relations": 0}, "usage": None,
+    }
+    if not s.kb_ids:
+        return empty
     usage = None
     ents = []
     if query:
         try:
-            ents, usage = await kg.link_entities(query, kb_id=kb_id)
+            ents, usage = await kg.link_entities(query, scope=s)
         except ProviderError:
-            ents = _fallback_seeds(query, kb_id)
+            ents = _fallback_seeds(query, s)
     if not ents and query:
-        ents = _fallback_seeds(query, kb_id)
+        ents = _fallback_seeds(query, s)
 
     seed_ids = [e["id"] for e in ents]
     if not seed_ids:
 
 
-        seed_ids = db.top_entity_ids(kb_id, limit=5)
-    edges, node_ids = _fetch_subgraph(seed_ids, kb_id, hops)
+        seed_ids = db.top_entity_ids(limit=5, scope=s)
+    edges, node_ids = _fetch_subgraph(seed_ids, s, hops)
     if not edges:
         return {
             "chunks": [], "triples": [], "entities": [], "paths": [],
-            "communities": [], "narrative": "", "usage": usage,
+            "communities": [], "cards": [], "narrative": "",
+            "stats": {"entities": 0, "relations": 0}, "usage": usage,
         }
 
     G = _build_digraph(edges)
@@ -271,10 +280,12 @@ async def read_graph(query: str = "", kb_id: int = None, hops: int = 2,
                     chunk_ids.append(cid)
     chunks = []
     if chunk_ids:
+        cjoin, ccond, cparams = authz.chunk_join_sql(s, "c", "d")
         marks = ",".join("?" * len(chunk_ids[:max_chunks]))
         rows = db.get_conn().execute(
-            f"SELECT id,doc_id,text FROM chunks WHERE id IN ({marks})",
-            tuple(chunk_ids[:max_chunks]),
+            "SELECT c.id,c.doc_id,c.text FROM chunks c " + cjoin +
+            f" WHERE c.id IN ({marks}) AND " + ccond,
+            tuple(chunk_ids[:max_chunks]) + tuple(cparams),
         ).fetchall()
         row_map = {r["id"]: r for r in rows}
         for rank, cid in enumerate(chunk_ids[:max_chunks]):
@@ -286,8 +297,8 @@ async def read_graph(query: str = "", kb_id: int = None, hops: int = 2,
                 })
 
     from . import notes as note_mod
-    note_block = note_mod.graph_notes_summary(kb_id, limit=8)
-    stats = db.graph_stats(kb_id)
+    note_block = note_mod.graph_notes_summary(scope=s, limit=8)
+    stats = db.graph_stats(scope=s)
     seed_names = [ent_map[i]["name"] for i in [e["id"] for e in ents] if i in ent_map]
     narrative = _render(seed_names, cards, paths, communities, note_block, stats)
     return {
@@ -303,7 +314,7 @@ async def read_graph(query: str = "", kb_id: int = None, hops: int = 2,
     }
 
 
-def render_subgraph_brief(edges, node_ids, kb_id=None, max_chars: int = 1200) -> str:
+def render_subgraph_brief(edges, node_ids, kb_id=None, scope=None, max_chars: int = 1200) -> str:
 
     G = _build_digraph(edges)
     if not G.number_of_nodes():

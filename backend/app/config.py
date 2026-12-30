@@ -249,6 +249,7 @@ def default_settings() -> dict:
             "base_url": PRESETS["siliconflow_free"]["base_url"],
             "api_key": "",
             "model": PRESETS["siliconflow_free"]["rerank_model"],
+            "candidate_k": 20,
         },
         "ocr": {
             "enabled": False,
@@ -279,7 +280,14 @@ def default_settings() -> dict:
 
 
             "use_native_context": True,
+            "bm25_enabled": True,
+            "bm25_k": 20,
+            "candidate_k": 15,
+            "graph_read_use_bm25": True,
+            "rrf_weights": {"vector": 1.0, "bm25": 1.0, "graph": 1.0},
         },
+        "evals": {"gate_required": True},
+        "index": {"active_embed_tag": "", "pending_embed_tag": ""},
         "provider_keys": {},
     }
     if os.environ.get("RAG_MOCK") == "1":
@@ -343,6 +351,16 @@ def _merge_defaults(saved: dict) -> dict:
 _settings_cache = None
 _settings_cache_env = None
 _settings_cache_lock = threading.RLock()
+_settings_override = threading.local()
+
+
+def set_settings_override(cfg: dict | None):
+    """仅用于评测 candidate 配置，进程内临时生效，不改动线上 settings 表。"""
+    _settings_override.cfg = cfg
+
+
+def get_settings_override() -> dict | None:
+    return getattr(_settings_override, "cfg", None)
 
 
 _ENV_KEYS = (
@@ -378,6 +396,9 @@ db.register_settings_invalidator(invalidate_settings_cache)
 def get_settings() -> dict:
 
     global _settings_cache, _settings_cache_env
+    override = get_settings_override()
+    if override is not None:
+        return _clone_settings(override)
     env = tuple(os.environ.get(k) for k in _ENV_KEYS)
     with _settings_cache_lock:
         if _settings_cache is not None and _settings_cache_env == env:
@@ -485,3 +506,9 @@ def mask_settings(cfg: dict) -> dict:
 def embed_tag(cfg: dict) -> str:
     e = cfg.get("embedding", {})
     return f"{e.get('provider','?')}::{e.get('model','?')}"
+
+
+def active_embed_tag(cfg: dict) -> str:
+    """检索用 tag：重嵌入未完成前继续使用旧 active tag，避免索引与模型不一致。"""
+    tag = str(db.get_setting("index.active_embed_tag") or "").strip()
+    return tag or embed_tag(cfg)

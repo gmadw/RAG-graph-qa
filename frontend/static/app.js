@@ -2,11 +2,25 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => document.querySelectorAll(s);
 
+let PRINCIPAL = null;
+let AUTH_MODE = "single";
+let _booted = false;
+
+function onUnauthorized() {
+  PRINCIPAL = null;
+  _booted = false;
+  const ov = $("#auth-overlay");
+  if (ov) ov.hidden = false;
+  const err = $("#auth-err");
+  if (err) err.hidden = true;
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     headers: { "Content-Type": "application/json" },
     ...opts,
   });
+  if (res.status === 401 && !opts.skipAuthRedirect) onUnauthorized();
   if (!res.ok) {
     let msg = res.statusText;
     try {
@@ -670,6 +684,7 @@ async function sendQuery() {
       }),
     });
     if (!res.ok) {
+      if (res.status === 401) onUnauthorized();
       let msg = "HTTP " + res.status;
       try { const j = await res.json(); if (j && j.detail) msg = j.detail; } catch (e) {}
       throw new Error(msg);
@@ -1190,6 +1205,7 @@ async function handleFiles(files) {
   try {
     const url = "/api/documents/upload" + (currentKbId != null ? "?kb_id=" + currentKbId : "");
     const res = await fetch(url, { method: "POST", body: fd });
+    if (res.status === 401) onUnauthorized();
     const j = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(j.detail || "上传失败");
     const skipped = j.skipped || [];
@@ -2058,7 +2074,94 @@ $("#chat-input").addEventListener("input", function () {
   this.style.height = "auto";
   this.style.height = Math.min(this.scrollHeight, 160) + "px";
 });
-(async function boot() {
+function applyPermissions(me) {
+  AUTH_MODE = me.auth_mode || "single";
+  PRINCIPAL = me.principal || null;
+  const chip = $("#auth-chip");
+  if (chip) chip.hidden = AUTH_MODE !== "team";
+  if (AUTH_MODE === "team" && PRINCIPAL) {
+    $("#auth-user").textContent = PRINCIPAL.username;
+    $("#auth-role").textContent = `${PRINCIPAL.role} · 密级 ${PRINCIPAL.clearance}`;
+  }
+  const isAdmin = AUTH_MODE === "single" || (PRINCIPAL && PRINCIPAL.role === "admin");
+  const settingsNav = $('#nav [data-view="settings"]');
+  if (settingsNav) settingsNav.style.display = isAdmin ? "" : "none";
+  const delKb = $("#btn-del-kb");
+  if (delKb) delKb.style.display = isAdmin ? "" : "none";
+}
+
+function showAuthOverlay(setupRequired) {
+  const ov = $("#auth-overlay");
+  if (!ov) return;
+  ov.hidden = false;
+  $("#auth-sub").textContent = setupRequired
+    ? "尚未创建管理员，请使用启动日志中的一次性初始化令牌完成设置"
+    : "请使用账号登录以访问知识库";
+  $("#auth-setup-form").hidden = !setupRequired;
+  $("#auth-login-form").hidden = setupRequired;
+  $("#auth-err").hidden = true;
+  if (setupRequired) $("#setup-token").focus();
+  else $("#login-username").focus();
+}
+
+function showAuthError(msg) {
+  const el = $("#auth-err");
+  if (el) { el.textContent = msg; el.hidden = false; }
+}
+
+async function submitAuth(path, body) {
+  try {
+    await api(path, {
+      method: "POST",
+      body: JSON.stringify(body),
+      skipAuthRedirect: true,
+    });
+    $("#auth-overlay").hidden = true;
+    await boot(true);
+  } catch (e) {
+    showAuthError(e.message);
+  }
+}
+
+(function bindAuthForms() {
+  const loginForm = $("#auth-login-form");
+  if (loginForm) loginForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    submitAuth("/api/auth/login", {
+      username: $("#login-username").value.trim(),
+      password: $("#login-password").value,
+    });
+  });
+  const setupForm = $("#auth-setup-form");
+  if (setupForm) setupForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    submitAuth("/api/auth/setup", {
+      setup_token: $("#setup-token").value.trim(),
+      username: $("#setup-username").value.trim(),
+      password: $("#setup-password").value,
+    });
+  });
+  const logout = $("#btn-logout");
+  if (logout) logout.addEventListener("click", async () => {
+    try { await api("/api/auth/logout", { method: "POST", skipAuthRedirect: true }); } catch (e) {}
+    showAuthOverlay(false);
+  });
+})();
+
+async function boot(force = false) {
+  if (_booted && !force) return;
+  let me;
+  try {
+    me = await api("/api/auth/me", { skipAuthRedirect: true });
+  } catch (e) {
+    showAuthOverlay(false);
+    return;
+  }
+  applyPermissions(me);
+  if (me.setup_required) { showAuthOverlay(true); return; }
+  $("#auth-overlay").hidden = true;
+  _booted = true;
+
   try {
     await loadKbs();
   } catch (e) {
@@ -2079,4 +2182,5 @@ $("#chat-input").addEventListener("input", function () {
     loadOcrTip();
   });
   setInterval(loadKbStatus, 8000);
-})();
+}
+boot();

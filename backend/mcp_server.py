@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextvars
+import functools
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -26,7 +29,7 @@ from typing import Any, Optional
 
 from mcp.server.fastmcp import FastMCP
 
-from app import config, db, documents, folder_source, graph, graph_context, notes, rag
+from app import auth, authz, audit, config, db, documents, folder_source, graph, graph_context, notes, rag
 from app.providers import (
     ProviderError,
     list_models as provider_list_models,
@@ -108,14 +111,244 @@ def _clamp(value: int, low: int, high: int) -> int:
 
 
 def _resolve_kb(kb_id: Optional[int]) -> int:
+    scope = authz.current_scope()
     if kb_id is None:
-        kbs = db.list_kbs()
-        if not kbs:
-            raise ValueError("没有可用知识库")
-        return kbs[0]["id"]
-    if not db.kb_exists(kb_id):
-        raise ValueError(f"知识库 {kb_id} 不存在")
-    return int(kb_id)
+        ids = sorted(scope.kb_ids)
+        if not ids:
+            raise ValueError("没有可读知识库")
+        return ids[0]
+    try:
+        kid = int(kb_id)
+    except (TypeError, ValueError):
+        raise ValueError(f"知识库 {kb_id} 不存在或无权访问")
+    if kid not in scope.kb_ids:
+        raise ValueError(f"知识库 {kb_id} 不存在或无权访问")
+    return kid
+
+
+# ---------------------------------------------------------------------------
+# MCP 网关：传输级身份、tool/write/admin/kb_ids 作用域、审计
+# ---------------------------------------------------------------------------
+
+_MCP_AUTH_HEADER: contextvars.ContextVar[str] = contextvars.ContextVar("mcp_auth_header", default="")
+_MCP_TRANSPORT: contextvars.ContextVar[str] = contextvars.ContextVar("mcp_transport", default="stdio")
+
+# 工具权限映射：write=写操作，admin=管理/高危操作
+_TOOL_POLICY: dict[str, tuple[bool, bool]] = {
+    "list_knowledge_bases": (False, False),
+    "create_knowledge_base": (True, True),
+    "update_knowledge_base": (True, True),
+    "delete_knowledge_base": (True, True),
+    "list_directories": (False, True),
+    "list_supported_files": (False, True),
+    "scan_knowledge_base_source": (True, False),
+    "list_documents": (False, False),
+    "get_document_status": (False, False),
+    "get_document_chunks": (False, False),
+    "ingest_document": (True, False),
+    "ingest_documents": (True, False),
+    "ingest_text": (True, False),
+    "reprocess_document": (True, False),
+    "rebuild_document_graph": (True, False),
+    "delete_document": (True, True),
+    "search_knowledge": (False, False),
+    "ask_knowledge": (False, False),
+    "graph_stats": (False, False),
+    "graph_data": (False, False),
+    "graph_search": (False, False),
+    "read_graph": (False, False),
+    "graph_insights": (False, False),
+    "search_entities": (False, False),
+    "entity_detail": (False, False),
+    "list_notes": (False, False),
+    "note_links": (False, False),
+    "note_context": (False, False),
+    "relink_notes": (True, False),
+    "list_chats": (False, False),
+    "get_chat_messages": (False, False),
+    "delete_chat": (True, False),
+    "submit_feedback": (False, False),
+    "get_runtime_settings": (False, True),
+    "update_runtime_settings": (True, True),
+    "list_model_presets": (False, False),
+    "test_model_section": (False, True),
+    "list_models": (False, True),
+}
+
+
+def _mcp_principal() -> Optional[authz.Principal]:
+    transport = _MCP_TRANSPORT.get()
+    header = _MCP_AUTH_HEADER.get()
+    if transport == "streamable-http":
+        if auth.auth_mode() == "team" or os.environ.get("RAG_MCP_REQUIRE_TOKEN") == "1":
+            if not header.lower().startswith("bearer "):
+                return None
+            return auth.resolve_api_token(header[7:].strip())
+        return authz.Principal.single()
+    # stdio：默认 local-admin；RAG_MCP_USER 可映射到指定用户
+    mcp_user = (os.environ.get("RAG_MCP_USER") or "").strip()
+    if mcp_user and auth.auth_mode() == "team":
+        row = auth.get_user_by_username(mcp_user)
+        if not row or row["disabled"]:
+            return None
+        return authz.Principal.from_user_row(row, auth_mode="team")
+    return authz.Principal.single()
+
+
+def _mcp_denied(tool: str, principal, params: dict, reason: str) -> str:
+    audit.audit_event(
+        "mcp." + tool, actor=principal, tool="mcp:" + tool,
+        params=params, decision="deny", result="error", error=reason,
+    )
+    return _error(reason)
+
+
+def _fs_roots() -> list[Path]:
+    """team 模式下 RAG_FS_ROOTS 目录白名单；未配置返回空列表（默认拒绝）。"""
+    roots = []
+    for raw in os.environ.get("RAG_FS_ROOTS", "").split(";"):
+        if not raw.strip():
+            continue
+        try:
+            p = Path(raw.strip()).expanduser().resolve()
+            if p.is_dir():
+                roots.append(p)
+        except OSError:
+            continue
+    return roots
+
+
+def _fs_allowed(path: Path) -> bool:
+    if auth.auth_mode() != "team":
+        return True
+    roots = _fs_roots()
+    return any(path == r or r in path.parents for r in roots)
+
+
+def _guard(tool: str, *, write: bool | None = None, admin: bool | None = None,
+           kb_arg: str = "kb_id", doc_arg: str = "doc_id",
+           chat_arg: str = "chat_id"):
+    """统一网关：身份→作用域→目标资源→审计；同时注入 ambient scope 给业务函数。"""
+    pw, pa = _TOOL_POLICY.get(tool, (False, False))
+    write = pw if write is None else write
+    admin = pa if admin is None else admin
+
+    def deco(fn):
+        sig = inspect.signature(fn)
+
+        def prepare(args, kwargs):
+            _ensure_db()
+            bound = sig.bind(*args, **kwargs)
+            params = audit.redact_params(_jsonable(dict(bound.arguments)))
+            principal = _mcp_principal()
+            if principal is None:
+                return None, None, None, _mcp_denied(tool, None, params, "未认证或凭证无效")
+            scope = authz.scope_for(principal)
+            allowed_tools = (principal.scopes or {}).get("tools", ["*"])
+            if allowed_tools not in (["*"], "*", None) and tool not in allowed_tools:
+                return None, None, None, _mcp_denied(tool, principal, params, "令牌无权调用该工具")
+            if admin and principal.auth_mode != "single" and not principal.is_admin:
+                return None, None, None, _mcp_denied(tool, principal, params, "该工具需要 admin 权限")
+            if write and principal.auth_mode != "single" and not (principal.scopes or {}).get("write", False):
+                return None, None, None, _mcp_denied(tool, principal, params, "只读令牌不能执行写操作")
+
+            vals = bound.arguments
+            kb_id = vals.get(kb_arg)
+            if kb_id is not None:
+                try:
+                    kid = int(kb_id)
+                except (TypeError, ValueError):
+                    return None, None, None, _mcp_denied(tool, principal, params, "知识库不存在或无权访问")
+                if not authz.can_read_kb(scope, kid):
+                    return None, None, None, _mcp_denied(tool, principal, params, "知识库不存在或无权访问")
+                if write and not authz.can_write_kb(principal, kid):
+                    return None, None, None, _mcp_denied(tool, principal, params, "无权写入该知识库")
+            elif write and kb_arg in sig.parameters and principal.auth_mode == "team":
+                writable = [k for k in sorted(scope.kb_ids) if authz.can_write_kb(principal, k)]
+                if not writable:
+                    return None, None, None, _mcp_denied(tool, principal, params, "没有可写的知识库")
+                bound.arguments[kb_arg] = writable[0]
+                kb_id = writable[0]
+
+            doc_id = vals.get(doc_arg)
+            if doc_id is not None:
+                doc = db.get_document(doc_id, scope=scope)
+                if not doc:
+                    return None, None, None, _mcp_denied(tool, principal, params, "文档不存在或无权访问")
+                if write and not authz.can_write_kb(principal, doc.get("kb_id")):
+                    return None, None, None, _mcp_denied(tool, principal, params, "无权修改该文档")
+
+            chat_id = vals.get(chat_arg)
+            if chat_id is not None and principal.auth_mode == "team":
+                chat = db.get_chat(chat_id)
+                if not chat or (not principal.is_admin and chat.get("user_id") != principal.user_id):
+                    return None, None, None, _mcp_denied(tool, principal, params, "会话不存在或无权访问")
+                if chat.get("kb_id") is not None and not authz.can_read_kb(scope, chat["kb_id"]):
+                    return None, None, None, _mcp_denied(tool, principal, params, "会话不存在或无权访问")
+            return bound, principal, scope, params
+
+        def finish(principal, params, result, exc):
+            err = ""
+            status = "ok"
+            if exc is not None:
+                status, err = "error", str(exc)[:300]
+            elif isinstance(result, str):
+                try:
+                    parsed = json.loads(result)
+                    if isinstance(parsed, dict) and parsed.get("error"):
+                        status, err = "error", str(parsed["error"])[:300]
+                except Exception:
+                    pass
+            audit.audit_event(
+                "mcp." + tool, actor=principal, tool="mcp:" + tool,
+                params=params, decision="allow", result=status, error=err,
+            )
+
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def async_wrapper(*args, **kwargs):
+                bound, principal, scope, params = prepare(args, kwargs)
+                if bound is None:
+                    return params
+                scope_token = authz.set_scope(scope)
+                principal_token = authz.set_principal(principal)
+                trace_token = audit.set_trace_id(audit.new_trace_id())
+                try:
+                    result = await fn(*bound.args, **bound.kwargs)
+                except Exception as exc:
+                    finish(principal, params, None, exc)
+                    raise
+                else:
+                    finish(principal, params, result, None)
+                    return result
+                finally:
+                    audit.reset_trace_id(trace_token)
+                    authz.reset_principal(principal_token)
+                    authz.reset_scope(scope_token)
+            return async_wrapper
+
+        @functools.wraps(fn)
+        def sync_wrapper(*args, **kwargs):
+            bound, principal, scope, params = prepare(args, kwargs)
+            if bound is None:
+                return params
+            scope_token = authz.set_scope(scope)
+            principal_token = authz.set_principal(principal)
+            trace_token = audit.set_trace_id(audit.new_trace_id())
+            try:
+                result = fn(*bound.args, **bound.kwargs)
+            except Exception as exc:
+                finish(principal, params, None, exc)
+                raise
+            else:
+                finish(principal, params, result, None)
+                return result
+            finally:
+                audit.reset_trace_id(trace_token)
+                authz.reset_principal(principal_token)
+                authz.reset_scope(scope_token)
+        return sync_wrapper
+    return deco
 
 
 def _safe_filename(name: str, default: str = "document") -> str:
@@ -295,6 +528,7 @@ async def _scan_kb_source(kb_id: int) -> dict:
 
 
 @mcp.tool()
+@_guard("list_knowledge_bases")
 def list_knowledge_bases() -> str:
     """列出全部知识库及其文档数、分块数，用于确认可检索范围。"""
     _ensure_db()
@@ -302,6 +536,7 @@ def list_knowledge_bases() -> str:
 
 
 @mcp.tool()
+@_guard("create_knowledge_base")
 async def create_knowledge_base(
     name: str, description: str = "", source_dir: str = ""
 ) -> str:
@@ -331,6 +566,7 @@ async def create_knowledge_base(
 
 
 @mcp.tool()
+@_guard("update_knowledge_base")
 def update_knowledge_base(
     kb_id: int, name: str, description: Optional[str] = None
 ) -> str:
@@ -348,6 +584,7 @@ def update_knowledge_base(
 
 
 @mcp.tool()
+@_guard("delete_knowledge_base")
 def delete_knowledge_base(kb_id: int, confirm: bool = False) -> str:
     """删除知识库及其文档。必须显式传入 confirm=true 才会执行。"""
     _ensure_db()
@@ -362,30 +599,38 @@ def delete_knowledge_base(kb_id: int, confirm: bool = False) -> str:
 
 
 @mcp.tool()
+@_guard("list_directories")
 def list_directories(path: str = "") -> str:
     """浏览本机目录，供 Agent 找到待解析文档；path 为空时从用户主目录开始。"""
+    team = auth.auth_mode() == "team"
+    roots = _fs_roots()
+    if team and not roots:
+        return _error("team 模式未配置 RAG_FS_ROOTS（分号分隔的绝对路径），默认禁止浏览服务器目录")
     raw = (path or "").strip().strip('"').strip("'")
     try:
         if raw:
             current = Path(raw).expanduser().resolve()
+            if not _fs_allowed(current):
+                return _error("目录超出 RAG_FS_ROOTS 允许范围")
             if not current.is_dir():
                 return _error(f"目录不存在：{current}")
         else:
-            current = Path.home() if Path.home().is_dir() else Path("/")
+            current = roots[0] if team else (Path.home() if Path.home().is_dir() else Path("/"))
     except OSError:
         return _error("路径无法解析")
 
-    roots = []
-    if os.name == "nt":
-        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
-            drive = Path(f"{letter}:\\")
-            try:
-                if drive.exists():
-                    roots.append(str(drive))
-            except OSError:
-                continue
-    else:
-        roots = ["/"]
+    roots = [str(r) for r in roots] if team else []
+    if not team:
+        if os.name == "nt":
+            for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+                drive = Path(f"{letter}:\\")
+                try:
+                    if drive.exists():
+                        roots.append(str(drive))
+                except OSError:
+                    continue
+        else:
+            roots = ["/"]
 
     directories = []
     try:
@@ -403,7 +648,9 @@ def list_directories(path: str = "") -> str:
     return _dump(
         {
             "path": str(current),
-            "parent": str(current.parent) if current.parent != current else "",
+            "parent": str(current.parent) if current.parent != current and (
+                not team or _fs_allowed(current.parent)
+            ) else "",
             "dirs": directories,
             "roots": roots,
         }
@@ -411,6 +658,7 @@ def list_directories(path: str = "") -> str:
 
 
 @mcp.tool()
+@_guard("list_supported_files")
 def list_supported_files(path: str, recursive: bool = False, limit: int = 200) -> str:
     """列出目录中可解析的 PDF/DOCX/Markdown/TXT/图片文件。"""
     _ensure_db()
@@ -418,6 +666,8 @@ def list_supported_files(path: str, recursive: bool = False, limit: int = 200) -
         root = folder_source.normalize_dir(path)
     except ValueError as exc:
         return _error(str(exc))
+    if auth.auth_mode() == "team" and not _fs_allowed(root):
+        return _error("目录超出 RAG_FS_ROOTS 允许范围")
 
     iterator = root.rglob("*") if recursive else root.iterdir()
     files = []
@@ -450,6 +700,7 @@ def list_supported_files(path: str, recursive: bool = False, limit: int = 200) -
 
 
 @mcp.tool()
+@_guard("scan_knowledge_base_source")
 async def scan_knowledge_base_source(kb_id: int) -> str:
     """扫描知识库绑定的文件夹，同步新增/修改/删除并处理变更文档。"""
     _ensure_db()
@@ -467,6 +718,7 @@ async def scan_knowledge_base_source(kb_id: int) -> str:
 
 
 @mcp.tool()
+@_guard("list_documents")
 def list_documents(kb_id: Optional[int] = None, limit: int = 50) -> str:
     """列出知识库中的文档。kb_id 为空时列出全部文档；limit 控制返回条数。"""
     _ensure_db()
@@ -475,6 +727,7 @@ def list_documents(kb_id: Optional[int] = None, limit: int = 50) -> str:
 
 
 @mcp.tool()
+@_guard("get_document_status")
 def get_document_status(doc_id: int) -> str:
     """查询文档解析、向量化和图谱构建状态。"""
     _ensure_db()
@@ -487,6 +740,7 @@ def get_document_status(doc_id: int) -> str:
 
 
 @mcp.tool()
+@_guard("get_document_chunks")
 def get_document_chunks(doc_id: int, limit: int = 20, max_chars: int = 1200) -> str:
     """按文档 ID 读取原始分块内容，适合在检索命中后展开全文上下文。"""
     _ensure_db()
@@ -505,6 +759,7 @@ def get_document_chunks(doc_id: int, limit: int = 20, max_chars: int = 1200) -> 
 
 
 @mcp.tool()
+@_guard("ingest_document")
 async def ingest_document(
     file_path: str, kb_id: Optional[int] = None, build_graph: Optional[bool] = None
 ) -> str:
@@ -522,6 +777,7 @@ async def ingest_document(
 
 
 @mcp.tool()
+@_guard("ingest_documents")
 async def ingest_documents(
     file_paths: list[str],
     kb_id: Optional[int] = None,
@@ -551,6 +807,7 @@ async def ingest_documents(
 
 
 @mcp.tool()
+@_guard("ingest_text")
 async def ingest_text(
     title: str,
     text: str,
@@ -581,6 +838,7 @@ async def ingest_text(
 
 
 @mcp.tool()
+@_guard("reprocess_document")
 async def reprocess_document(
     doc_id: int, build_graph: Optional[bool] = None
 ) -> str:
@@ -597,6 +855,7 @@ async def reprocess_document(
 
 
 @mcp.tool()
+@_guard("rebuild_document_graph")
 async def rebuild_document_graph(doc_id: int) -> str:
     """强制重建指定文档的知识图谱，并执行实体消解与描述后处理。"""
     _ensure_db()
@@ -626,6 +885,7 @@ async def rebuild_document_graph(doc_id: int) -> str:
 
 
 @mcp.tool()
+@_guard("delete_document")
 def delete_document(doc_id: int, confirm: bool = False) -> str:
     """删除文档及其分块、关系。必须显式传入 confirm=true 才会执行。"""
     _ensure_db()
@@ -644,6 +904,7 @@ def delete_document(doc_id: int, confirm: bool = False) -> str:
 
 
 @mcp.tool()
+@_guard("search_knowledge")
 async def search_knowledge(
     query: str,
     kb_id: Optional[int] = None,
@@ -686,6 +947,7 @@ async def search_knowledge(
 
 
 @mcp.tool()
+@_guard("ask_knowledge")
 async def ask_knowledge(
     query: str,
     kb_id: Optional[int] = None,
@@ -717,7 +979,11 @@ async def ask_knowledge(
                 history = db.get_messages(chat_id)
         resolved_kb = _resolve_kb(resolved_kb)
         if persist and chat_id is None:
-            chat_id = db.create_chat(query[:24], kb_id=resolved_kb)
+            p = _mcp_principal() or authz.Principal.single()
+            chat_id = db.create_chat(
+                query[:24], kb_id=resolved_kb,
+                user_id=p.user_id if p.auth_mode == "team" else None,
+            )
         if persist:
             db.add_message(chat_id, "user", query)
     except ValueError as exc:
@@ -780,6 +1046,7 @@ async def ask_knowledge(
 
 
 @mcp.tool()
+@_guard("graph_stats")
 def graph_stats(kb_id: Optional[int] = None) -> str:
     """获取实体数、关系数以及笔记双链统计；kb_id 为空时统计全库。"""
     _ensure_db()
@@ -789,6 +1056,7 @@ def graph_stats(kb_id: Optional[int] = None) -> str:
 
 
 @mcp.tool()
+@_guard("graph_data")
 def graph_data(
     query: str = "", kb_id: Optional[int] = None, limit: int = 300
 ) -> str:
@@ -812,6 +1080,7 @@ def graph_data(
 
 
 @mcp.tool()
+@_guard("graph_search")
 async def graph_search(
     query: str, hops: int = 2, top_k: int = 8, kb_id: Optional[int] = None
 ) -> str:
@@ -845,6 +1114,7 @@ async def graph_search(
 
 
 @mcp.tool()
+@_guard("read_graph")
 async def read_graph(
     query: str = "",
     kb_id: Optional[int] = None,
@@ -887,6 +1157,7 @@ async def read_graph(
 
 
 @mcp.tool()
+@_guard("graph_insights")
 async def graph_insights(
     query: str = "", kb_id: Optional[int] = None, hops: int = 2, top_k: int = 8
 ) -> str:
@@ -915,6 +1186,7 @@ async def graph_insights(
 
 
 @mcp.tool()
+@_guard("search_entities")
 def search_entities(query: str, kb_id: Optional[int] = None, limit: int = 30) -> str:
     """按名称或别名搜索实体；指定 kb_id 时只保留该知识库中的实体。"""
     _ensure_db()
@@ -926,6 +1198,7 @@ def search_entities(query: str, kb_id: Optional[int] = None, limit: int = 30) ->
 
 
 @mcp.tool()
+@_guard("entity_detail")
 def entity_detail(
     entity_id: int,
     kb_id: Optional[int] = None,
@@ -950,6 +1223,7 @@ def entity_detail(
 
 
 @mcp.tool()
+@_guard("list_notes")
 def list_notes(kb_id: Optional[int] = None, limit: int = 100) -> str:
     """列出 Markdown 笔记、双链统计和未解析链接。"""
     _ensure_db()
@@ -963,6 +1237,7 @@ def list_notes(kb_id: Optional[int] = None, limit: int = 100) -> str:
 
 
 @mcp.tool()
+@_guard("note_links")
 def note_links(
     doc_id: int, backlink_limit: int = 50, outlink_limit: int = 100
 ) -> str:
@@ -985,6 +1260,7 @@ def note_links(
 
 
 @mcp.tool()
+@_guard("note_context")
 def note_context(doc_id: int, backlink_limit: int = 5) -> str:
     """读取某篇笔记的正文摘要与反向链接上下文。"""
     _ensure_db()
@@ -1006,6 +1282,7 @@ def note_context(doc_id: int, backlink_limit: int = 5) -> str:
 
 
 @mcp.tool()
+@_guard("relink_notes")
 def relink_notes(kb_id: Optional[int] = None) -> str:
     """回填笔记元数据、重新解析双链并重建图谱中的 wikilink 边。"""
     _ensure_db()
@@ -1029,13 +1306,20 @@ def relink_notes(kb_id: Optional[int] = None) -> str:
 
 
 @mcp.tool()
+@_guard("list_chats")
 def list_chats() -> str:
-    """列出项目保存的问答会话。"""
+    """列出当前身份可见的问答会话。"""
     _ensure_db()
+    p = _mcp_principal() or authz.Principal.single()
+    if p.auth_mode == "team":
+        return _dump(db.list_chats(
+            user_id=p.user_id, scope=authz.scope_for(p), include_all=p.is_admin,
+        ))
     return _dump(db.list_chats())
 
 
 @mcp.tool()
+@_guard("get_chat_messages")
 def get_chat_messages(chat_id: int) -> str:
     """读取指定会话的消息、引用和用量统计。"""
     _ensure_db()
@@ -1045,6 +1329,7 @@ def get_chat_messages(chat_id: int) -> str:
 
 
 @mcp.tool()
+@_guard("delete_chat")
 def delete_chat(chat_id: int, confirm: bool = False) -> str:
     """删除会话及其消息。必须显式传入 confirm=true 才会执行。"""
     _ensure_db()
@@ -1057,12 +1342,19 @@ def delete_chat(chat_id: int, confirm: bool = False) -> str:
 
 
 @mcp.tool()
+@_guard("submit_feedback")
 def submit_feedback(message_id: int, vote: int) -> str:
     """给助手回答点赞或点踩；vote>=0 为赞同，vote<0 为反对。"""
     _ensure_db()
     message = db.get_message(message_id)
     if not message or message.get("role") != "assistant":
         return _error("消息不存在或不是助手回答")
+    p = _mcp_principal() or authz.Principal.single()
+    chat = db.get_chat(message["chat_id"])
+    if p.auth_mode == "team" and (
+        not chat or (not p.is_admin and chat.get("user_id") != p.user_id)
+    ):
+        return _error("消息不存在或无权访问")
     query = db.prev_user_query(message["chat_id"], message_id)
     normalized_vote = 1 if int(vote) >= 0 else -1
     items = [
@@ -1079,6 +1371,7 @@ def submit_feedback(message_id: int, vote: int) -> str:
 
 
 @mcp.tool()
+@_guard("get_runtime_settings")
 def get_runtime_settings() -> str:
     """读取当前运行配置；API Key 仅返回打码值。"""
     _ensure_db()
@@ -1086,6 +1379,7 @@ def get_runtime_settings() -> str:
 
 
 @mcp.tool()
+@_guard("update_runtime_settings")
 def update_runtime_settings(
     retrieval: Optional[dict] = None,
     graph_settings: Optional[dict] = None,
@@ -1107,6 +1401,7 @@ def update_runtime_settings(
 
 
 @mcp.tool()
+@_guard("list_model_presets")
 def list_model_presets() -> str:
     """列出项目内置的模型服务预设。"""
     _ensure_db()
@@ -1114,6 +1409,7 @@ def list_model_presets() -> str:
 
 
 @mcp.tool()
+@_guard("test_model_section")
 async def test_model_section(section: str) -> str:
     """测试 LLM/Embedding/Rerank/OCR 四个模型配置段的连通性。"""
     _ensure_db()
@@ -1126,6 +1422,7 @@ async def test_model_section(section: str) -> str:
 
 
 @mcp.tool()
+@_guard("list_models")
 async def list_models(section: str) -> str:
     """查询模型服务端点当前可用的模型列表。"""
     _ensure_db()
@@ -1135,6 +1432,46 @@ async def list_models(section: str) -> str:
         return _dump(await provider_list_models(section))
     except ProviderError as exc:
         return _dump({"ok": False, "models": [], "error": str(exc), "section": section})
+
+
+class _McpGatewayASGI:
+    """HTTP 传输的传输级鉴权：在 MCP 会话建立前拒绝无凭证/无效凭证并写审计。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        from starlette.responses import JSONResponse
+        headers = dict(scope.get("headers") or [])
+        auth_header = headers.get(b"authorization", b"").decode("latin-1")
+        trace_header = headers.get(b"x-trace-id", b"").decode("latin-1")
+        t_transport = _MCP_TRANSPORT.set("streamable-http")
+        t_auth = _MCP_AUTH_HEADER.set(auth_header)
+        t_trace = audit.set_trace_id(trace_header)
+        try:
+            need_token = auth.auth_mode() == "team" or os.environ.get("RAG_MCP_REQUIRE_TOKEN") == "1"
+            if need_token:
+                token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+                principal = auth.resolve_api_token(token) if token else None
+                if principal is None:
+                    audit.audit_event(
+                        "mcp.http_denied", decision="deny", result="error",
+                        error="HTTP 模式缺少或无效 Bearer Token", tool=scope.get("path", "/mcp"),
+                    )
+                    resp = JSONResponse(
+                        {"error": "未认证：HTTP 模式必须提供有效的 Bearer API Token"},
+                        status_code=401,
+                    )
+                    await resp(scope, receive, send)
+                    return
+            await self.app(scope, receive, send)
+        finally:
+            audit.reset_trace_id(t_trace)
+            _MCP_AUTH_HEADER.reset(t_auth)
+            _MCP_TRANSPORT.reset(t_transport)
 
 
 def main() -> None:
@@ -1152,8 +1489,18 @@ def main() -> None:
     mcp.settings.host = args.host
     mcp.settings.port = args.port
     if args.transport == "streamable-http":
+        try:
+            auth.check_listen_guard(args.host)
+        except auth.InsecureListenError as exc:
+            print(f"[启动拒绝] {exc}", file=sys.stderr)
+            raise SystemExit(2)
+        import uvicorn
         print(f"[*] MCP Streamable HTTP: http://{args.host}:{args.port}/mcp")
-    mcp.run(transport=args.transport)
+        uvicorn.run(_McpGatewayASGI(mcp.streamable_http_app()),
+                    host=args.host, port=args.port, log_level="info")
+    else:
+        _MCP_TRANSPORT.set("stdio")
+        mcp.run(transport="stdio")
 
 
 if __name__ == "__main__":

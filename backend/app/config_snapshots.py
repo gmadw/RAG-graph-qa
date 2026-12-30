@@ -1,0 +1,137 @@
+"""配置快照与闸门：高危模型/端点变更先入 candidate，评测通过后才应用，失败回滚并审计。"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+from . import audit, config, db
+
+HIGH_RISK_SECTIONS = ("llm", "embedding", "rerank", "ocr")
+HIGH_RISK_FIELDS = ("base_url", "model", "reasoning_level", "reasoning_protocol", "temperature")
+
+
+def baseline_path() -> Path:
+    return Path(os.environ.get("RAG_EVAL_BASELINE") or (Path(__file__).resolve().parents[2] / "evals" / "baseline.json"))
+
+
+def golden_dataset_path() -> Path:
+    return Path(os.environ.get("RAG_GOLDEN_DATASET") or
+                (Path(__file__).resolve().parents[2] / "evals" / "golden" / "baseline.jsonl"))
+
+
+def gating_active() -> bool:
+    """人工确认 baseline + gate_required 时，模型/端点变更必须先过闸门才生效。"""
+    if not (config.get_settings().get("evals") or {}).get("gate_required", True):
+        return False
+    p = baseline_path()
+    if not p.is_file():
+        return False
+    try:
+        return bool(json.loads(p.read_text(encoding="utf-8")).get("confirmed"))
+    except Exception:
+        return False
+
+
+def snapshot_if_high_risk(before: dict, after: dict, changed_by: int | None = None) -> dict | None:
+    """检测 llm/embedding/rerank/ocr 的高危字段变更，返回 candidate 快照或 None。"""
+    diffs = {}
+    for section in HIGH_RISK_SECTIONS:
+        b = (before.get(section) or {})
+        a = (after.get(section) or {})
+        changed = {k: {"before": b.get(k), "after": a.get(k)}
+                   for k in HIGH_RISK_FIELDS if b.get(k) != a.get(k)}
+        if changed:
+            diffs[section] = changed
+    if not diffs:
+        return None
+    section = ",".join(sorted(diffs))
+    with db.write_lock:
+        conn = db.get_conn()
+        cur = conn.execute(
+            "INSERT INTO config_snapshots(section,before_json,after_json,status,changed_by,created_at) "
+            "VALUES(?,?,?,'candidate',?,?)",
+            (section,
+             json.dumps({s: before.get(s) for s in diffs}, ensure_ascii=False),
+             json.dumps({s: after.get(s) for s in diffs}, ensure_ascii=False),
+             changed_by, time.time()),
+        )
+        conn.commit()
+        sid = cur.lastrowid
+    return {"id": sid, "sections": diffs}
+
+
+def finalize(snapshot_id: int, *, passed: bool, run_id: int | None = None, actor=None) -> dict:
+    """评测闸门结论落地：通过则应用并设置 active；失败保留原配置并写 config.rollback。"""
+    row = db.get_conn().execute(
+        "SELECT * FROM config_snapshots WHERE id=?", (snapshot_id,)
+    ).fetchone()
+    if not row:
+        raise ValueError("配置快照不存在")
+    snap = dict(row)
+    if snap["status"] != "candidate":
+        return snap
+    before = json.loads(snap["before_json"] or "{}")
+    after = json.loads(snap["after_json"] or "{}")
+    if passed:
+        saved = db.get_setting("settings", {}) or {}
+        for section, sec_cfg in after.items():
+            if isinstance(sec_cfg, dict):
+                saved[section] = {**saved.get(section, {}), **sec_cfg}
+        db.set_setting("settings", saved)
+        status = "active"
+        audit.audit_event("config.applied", actor=actor, resource_type="config_snapshot",
+                          resource_id=snapshot_id, params={"sections": sorted(after),
+                                                          "eval_run_id": run_id})
+    else:
+        status = "rejected"
+        audit.audit_event("config.rollback", actor=actor, resource_type="config_snapshot",
+                          resource_id=snapshot_id, decision="deny", result="error",
+                          error="评测闸门未通过，候选配置已丢弃",
+                          params={"before": before, "after": after, "eval_run_id": run_id})
+    with db.write_lock:
+        db.get_conn().execute(
+            "UPDATE config_snapshots SET status=?, eval_run_id=?, resolved_at=? WHERE id=?",
+            (status, run_id, time.time(), snapshot_id),
+        )
+        db.get_conn().commit()
+    return dict(db.get_conn().execute("SELECT * FROM config_snapshots WHERE id=?", (snapshot_id,)).fetchone())
+
+
+def begin_embedding_transition(new_tag: str, *, actor=None) -> int:
+    """写 pending_embed_tag 并为每个有 chunk 的文档入队 reembed；active 保持不变。"""
+    db.set_setting("index.pending_embed_tag", new_tag)
+    now = time.time()
+    with db.write_lock:
+        conn = db.get_conn()
+        doc_ids = [r["doc_id"] for r in conn.execute(
+            "SELECT DISTINCT doc_id FROM chunks WHERE doc_id IS NOT NULL"
+        ).fetchall()]
+        conn.executemany(
+            "INSERT INTO ingestion_jobs(doc_id,kind,status,attempts,max_attempts,payload,created_at) "
+            "VALUES(?,'reembed','pending',0,3,?,?)",
+            [(did, json.dumps({"embed_tag": new_tag}), now) for did in doc_ids],
+        )
+        conn.commit()
+    audit.audit_event("embedding.reembed_started", actor=actor,
+                      params={"pending_tag": new_tag, "docs": len(doc_ids)})
+    return len(doc_ids)
+
+
+def complete_embedding_transition(*, actor=None) -> str:
+    """所有 reembed 完成后由评测闸门触发原子切换 active tag。"""
+    pending = str(db.get_setting("index.pending_embed_tag") or "").strip()
+    if not pending:
+        raise ValueError("没有待切换的 embedding tag")
+    remaining = db.get_conn().execute(
+        "SELECT COUNT(*) c FROM ingestion_jobs WHERE kind='reembed' AND status!='done'"
+    ).fetchone()["c"]
+    if remaining:
+        raise ValueError(f"仍有 {remaining} 个 reembed 任务未完成")
+    db.set_setting("index.active_embed_tag", pending)
+    db.set_setting("index.pending_embed_tag", "")
+    db.invalidate_search_cache()
+    audit.audit_event("embedding.active_switched", actor=actor, params={"active_tag": pending})
+    return pending

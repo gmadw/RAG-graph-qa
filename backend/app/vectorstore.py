@@ -3,7 +3,7 @@ import asyncio
 
 import numpy as np
 from . import db
-from .config import get_settings, embed_tag
+from .config import get_settings, active_embed_tag
 
 _ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "estimated": False}
 
@@ -15,13 +15,13 @@ async def embed_query(query: str):
     return np.asarray(vecs[0], dtype=np.float32), usage
 
 
-async def vector_search(query: str, top_k: int = 6, kb_id: int = None):
+async def vector_search(query: str, top_k: int = 6, kb_id: int = None, scope=None):
 
     cfg = get_settings()
-    tag = embed_tag(cfg)
+    tag = active_embed_tag(cfg)
 
 
-    ids, texts, docs, mat = await asyncio.to_thread(db.all_vectors, tag, kb_id)
+    ids, texts, docs, mat = await asyncio.to_thread(db.all_vectors, tag, kb_id, scope)
 
 
     if mat is None or len(ids) == 0:

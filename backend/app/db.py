@@ -1,10 +1,14 @@
 
 import os
+import shutil
 import sqlite3
 import json
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
+
+from . import authz
 
 
 DATA_DIR = Path(os.environ.get("RAG_DATA_DIR") or (Path(__file__).resolve().parent.parent / "data"))
@@ -104,6 +108,9 @@ CREATE TABLE IF NOT EXISTS knowledge_bases(
   name TEXT NOT NULL,
   description TEXT DEFAULT '',
   source_dir TEXT DEFAULT '',        -- 文件夹来源的绝对路径，空串表示普通上传型知识库
+  default_sensitivity INTEGER DEFAULT 1,
+  egress_policy TEXT DEFAULT 'inherit',
+  redaction_policy TEXT DEFAULT 'off',
   created_at REAL
 );
 CREATE TABLE IF NOT EXISTS documents(
@@ -123,6 +130,9 @@ CREATE TABLE IF NOT EXISTS documents(
   source_mtime REAL DEFAULT 0,        -- 原位文件修改时间，用于增量扫描跳过未变文件
   note_title TEXT DEFAULT '',         -- Obsidian/ Markdown 笔记标题（非笔记为空）
   note_meta TEXT DEFAULT '',          -- 笔记元信息 JSON：aliases/tags/frontmatter
+  sensitivity INTEGER DEFAULT 1,      -- 文档密级 0..3
+  owner_id INTEGER,                   -- 入库用户
+  ingested_at REAL,                   -- 入库完成时间
   created_at REAL
 );
 CREATE TABLE IF NOT EXISTS chunks(
@@ -131,7 +141,10 @@ CREATE TABLE IF NOT EXISTS chunks(
   chunk_index INTEGER DEFAULT 0,
   text TEXT DEFAULT '',
   vector BLOB,
-  embed_tag TEXT DEFAULT ''
+  embed_tag TEXT DEFAULT '',
+  char_start INTEGER DEFAULT -1,
+  char_end INTEGER DEFAULT -1,
+  page_no INTEGER
 );
 CREATE TABLE IF NOT EXISTS entities(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -185,6 +198,7 @@ CREATE TABLE IF NOT EXISTS chats(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   kb_id INTEGER REFERENCES knowledge_bases(id) ON DELETE SET NULL,
   title TEXT DEFAULT '新对话',
+  user_id INTEGER,
   created_at REAL
 );
 CREATE TABLE IF NOT EXISTS messages(
@@ -223,6 +237,177 @@ CREATE INDEX IF NOT EXISTS idx_messages_chat_role_id ON messages(chat_id, role, 
 """
 
 
+SCHEMA_VERSION = 2
+
+# G0（WP0）增量表、索引与append-only触发器；全部幂等，由 _migrate 执行。
+SCHEMA_V2 = """
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL UNIQUE,
+  display_name TEXT DEFAULT '',
+  role TEXT NOT NULL DEFAULT 'viewer' CHECK(role IN ('admin','editor','viewer')),
+  clearance INTEGER NOT NULL DEFAULT 0 CHECK(clearance BETWEEN 0 AND 3),
+  password_hash TEXT NOT NULL,
+  disabled INTEGER DEFAULT 0,
+  created_at REAL
+);
+CREATE TABLE IF NOT EXISTS sessions(
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at REAL, expires_at REAL, revoked_at REAL
+);
+CREATE TABLE IF NOT EXISTS api_tokens(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  label TEXT DEFAULT '', token_hash TEXT NOT NULL UNIQUE, token_prefix TEXT DEFAULT '',
+  scopes TEXT NOT NULL DEFAULT '{}',
+  expires_at REAL, revoked_at REAL, last_used_at REAL, created_at REAL
+);
+CREATE TABLE IF NOT EXISTS kb_acl(
+  kb_id INTEGER NOT NULL REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+  principal_type TEXT NOT NULL CHECK(principal_type IN ('user','role')),
+  principal_id TEXT NOT NULL,
+  permission TEXT NOT NULL CHECK(permission IN ('read','write','admin')),
+  granted_by INTEGER, created_at REAL,
+  PRIMARY KEY(kb_id, principal_type, principal_id, permission)
+);
+CREATE TABLE IF NOT EXISTS document_texts(
+  doc_id INTEGER PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+  text TEXT DEFAULT '', sha256 TEXT DEFAULT '', updated_at REAL
+);
+CREATE TABLE IF NOT EXISTS ingestion_jobs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  doc_id INTEGER, kb_id INTEGER,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 3,
+  payload TEXT DEFAULT '{}', error TEXT DEFAULT '',
+  created_at REAL, started_at REAL, finished_at REAL, lease_until REAL
+);
+CREATE TABLE IF NOT EXISTS sync_state(
+  kb_id INTEGER PRIMARY KEY REFERENCES knowledge_bases(id) ON DELETE CASCADE,
+  last_scan_at REAL, last_ok_at REAL, last_error TEXT DEFAULT '',
+  stats TEXT DEFAULT '{}', next_run_at REAL
+);
+CREATE TABLE IF NOT EXISTS message_verifications(
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+  passed INTEGER NOT NULL, mode TEXT NOT NULL, report TEXT NOT NULL, created_at REAL
+);
+CREATE TABLE IF NOT EXISTS prompt_versions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL, version INTEGER NOT NULL, content TEXT NOT NULL,
+  sha256 TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft',
+  created_by INTEGER, created_at REAL, activated_at REAL, UNIQUE(name, version)
+);
+CREATE TABLE IF NOT EXISTS eval_runs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT DEFAULT 'golden', git_sha TEXT DEFAULT '', index_version TEXT DEFAULT '',
+  prompt_hash TEXT DEFAULT '', model_sig TEXT DEFAULT '', kb_id INTEGER,
+  dataset TEXT, metrics TEXT NOT NULL DEFAULT '{}',
+  gate_passed INTEGER, gate_detail TEXT DEFAULT '{}', config_snapshot_id INTEGER,
+  created_at REAL, finished_at REAL
+);
+CREATE TABLE IF NOT EXISTS config_snapshots(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  section TEXT NOT NULL, before_json TEXT, after_json TEXT,
+  status TEXT DEFAULT 'candidate',
+  eval_run_id INTEGER, changed_by INTEGER, created_at REAL, resolved_at REAL
+);
+CREATE TABLE IF NOT EXISTS audit_log(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts REAL NOT NULL,
+  actor_user_id INTEGER, actor_name TEXT DEFAULT '', agent_id TEXT DEFAULT '',
+  delegation_chain TEXT DEFAULT '[]', app_version TEXT DEFAULT '',
+  action TEXT NOT NULL, tool TEXT DEFAULT '',
+  resource_type TEXT DEFAULT '', resource_id TEXT DEFAULT '', kb_id INTEGER,
+  params TEXT DEFAULT '{}', policy_version TEXT DEFAULT '',
+  decision TEXT NOT NULL DEFAULT 'allow', approval_id INTEGER, approver_id INTEGER,
+  result TEXT DEFAULT 'ok', error TEXT DEFAULT '',
+  trace_id TEXT NOT NULL, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
+CREATE TABLE IF NOT EXISTS approvals(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_type TEXT NOT NULL, payload TEXT NOT NULL, evidence TEXT DEFAULT '{}',
+  requested_by INTEGER, status TEXT DEFAULT 'pending',
+  approver_1 INTEGER, approver_2 INTEGER, required INTEGER DEFAULT 1,
+  created_at REAL, expires_at REAL, decided_at REAL
+);
+CREATE TABLE IF NOT EXISTS retrieval_logs(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, user_id INTEGER, kb_id INTEGER,
+  mode TEXT, query_hash TEXT, top_docs TEXT DEFAULT '[]', top_scores TEXT DEFAULT '[]',
+  rerank_docs TEXT DEFAULT '[]', latency_ms INTEGER, trace_id TEXT
+);
+CREATE TABLE IF NOT EXISTS daily_metrics(
+  day TEXT NOT NULL, metric TEXT NOT NULL, value REAL, meta TEXT DEFAULT '{}',
+  PRIMARY KEY(day, metric)
+);
+CREATE INDEX IF NOT EXISTS idx_documents_kb_sens ON documents(kb_id, sensitivity);
+CREATE INDEX IF NOT EXISTS idx_ingestion_jobs_status_created ON ingestion_jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts);
+CREATE INDEX IF NOT EXISTS idx_audit_log_trace ON audit_log(trace_id);
+CREATE INDEX IF NOT EXISTS idx_kb_acl_principal ON kb_acl(principal_type, principal_id);
+CREATE INDEX IF NOT EXISTS idx_retrieval_logs_ts ON retrieval_logs(ts);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log(actor_user_id, ts);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(tokens, tokenize='unicode61');
+"""
+
+
+def backup_dir() -> Path:
+    d = DATA_DIR / "backups"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def backup_db(db_path=None, backup_to=None, keep: int = 10, label: str = "") -> Path | None:
+    """使用 SQLite 在线备份 API 生成一致性快照，并只保留最近 keep 份。"""
+    src = Path(db_path or DB_PATH)
+    if not src.is_file():
+        return None
+    dest_dir = Path(backup_to or backup_dir())
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    suffix = f"-{label}" if label else ""
+    dest = dest_dir / f"app-{stamp}{suffix}.db"
+    seq = 1
+    while dest.exists():
+        dest = dest_dir / f"app-{stamp}-{seq}{suffix}.db"
+        seq += 1
+    src_conn = sqlite3.connect(src.as_uri() + "?mode=ro", uri=True, timeout=30)
+    dst_conn = sqlite3.connect(dest, timeout=30)
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+    if keep and keep > 0:
+        files = sorted(dest_dir.glob("app-*.db"), key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+        for old in files[keep:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+    return dest
+
+
+def _needs_upgrade_backup(conn) -> bool:
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+    except sqlite3.Error:
+        return False
+    if version >= SCHEMA_VERSION:
+        return False
+    tables = {r["name"] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    ).fetchall()}
+    return bool(tables.intersection({"documents", "knowledge_bases", "users", "audit_log"}))
+
+
 def get_conn() -> sqlite3.Connection:
     conn = getattr(_local, "conn", None)
     if conn is None:
@@ -241,53 +426,88 @@ def init_db():
     with write_lock:
         conn = get_conn()
         conn.execute("PRAGMA journal_mode=WAL")
-
+        if _needs_upgrade_backup(conn):
+            path = backup_db(label="pre-migrate")
+            if path:
+                print(f"[migrate] 迁移前已备份数据库：{path}")
         _migrate(conn)
         conn.executescript(SCHEMA)
+        conn.executescript(SCHEMA_V2)
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         _seed_default_kb(conn)
         conn.commit()
+    from . import bm25, prompts
+    bm25.backfill_missing()
+    prompts.ensure_seeded()
     moved = migrate_legacy_uploads()
     if moved:
         print(f"[migrate] 已把 {moved} 个历史文档归位到各自知识库目录（uploads/kb_*）")
 
 
-def _migrate(conn):
-
+def _ensure_columns(conn, table: str, columns: dict) -> set:
+    """判重增加列，返回本次真正新增的列名集合。"""
     tables = {r["name"] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'"
     ).fetchall()}
-    if "documents" in tables:
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(documents)").fetchall()}
-        if "content_hash" not in cols:
-            conn.execute("ALTER TABLE documents ADD COLUMN content_hash TEXT DEFAULT ''")
-        if "kb_id" not in cols:
-            conn.execute("ALTER TABLE documents ADD COLUMN kb_id INTEGER")
-        if "note_title" not in cols:
-            conn.execute("ALTER TABLE documents ADD COLUMN note_title TEXT DEFAULT ''")
-        if "note_meta" not in cols:
-            conn.execute("ALTER TABLE documents ADD COLUMN note_meta TEXT DEFAULT ''")
-        if "source_path" not in cols:
-            conn.execute("ALTER TABLE documents ADD COLUMN source_path TEXT DEFAULT ''")
-        if "source_mtime" not in cols:
-            conn.execute("ALTER TABLE documents ADD COLUMN source_mtime REAL DEFAULT 0")
-    if "knowledge_bases" in tables:
-        kcols = {r["name"] for r in conn.execute("PRAGMA table_info(knowledge_bases)").fetchall()}
-        if "source_dir" not in kcols:
-            conn.execute("ALTER TABLE knowledge_bases ADD COLUMN source_dir TEXT DEFAULT ''")
-    if "relations" in tables:
-        rcols = {r["name"] for r in conn.execute("PRAGMA table_info(relations)").fetchall()}
-        if "inferred" not in rcols:
-            conn.execute("ALTER TABLE relations ADD COLUMN inferred INTEGER DEFAULT 0")
-        if "kind" not in rcols:
-            conn.execute("ALTER TABLE relations ADD COLUMN kind TEXT DEFAULT 'extracted'")
-    if "chats" in tables:
-        ccols = {r["name"] for r in conn.execute("PRAGMA table_info(chats)").fetchall()}
-        if "kb_id" not in ccols:
-            conn.execute("ALTER TABLE chats ADD COLUMN kb_id INTEGER")
-    if "messages" in tables:
-        mcols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
-        if "stats" not in mcols:
-            conn.execute("ALTER TABLE messages ADD COLUMN stats TEXT DEFAULT ''")
+    if table not in tables:
+        return set()
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    added = set()
+    for name, definition in columns.items():
+        if name not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+            added.add(name)
+    return added
+
+
+def _migrate(conn):
+
+    _ensure_columns(conn, "documents", {
+        "content_hash": "TEXT DEFAULT ''",
+        "kb_id": "INTEGER",
+        "note_title": "TEXT DEFAULT ''",
+        "note_meta": "TEXT DEFAULT ''",
+        "source_path": "TEXT DEFAULT ''",
+        "source_mtime": "REAL DEFAULT 0",
+        "sensitivity": "INTEGER DEFAULT 1",
+        "owner_id": "INTEGER",
+        "ingested_at": "REAL",
+    })
+    _ensure_columns(conn, "knowledge_bases", {
+        "source_dir": "TEXT DEFAULT ''",
+        "default_sensitivity": "INTEGER DEFAULT 1",
+        "egress_policy": "TEXT DEFAULT 'inherit'",
+        "redaction_policy": "TEXT DEFAULT 'off'",
+    })
+    _ensure_columns(conn, "relations", {
+        "inferred": "INTEGER DEFAULT 0",
+        "kind": "TEXT DEFAULT 'extracted'",
+    })
+    _ensure_columns(conn, "chats", {
+        "kb_id": "INTEGER",
+        "user_id": "INTEGER",
+    })
+    _ensure_columns(conn, "messages", {
+        "stats": "TEXT DEFAULT ''",
+    })
+    _ensure_columns(conn, "chunks", {
+        "char_start": "INTEGER DEFAULT -1",
+        "char_end": "INTEGER DEFAULT -1",
+        "page_no": "INTEGER",
+    })
+
+    # 存量数据回填：知识库默认 L1，文档继承所属知识库默认密级
+    existing = {r["name"] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    ).fetchall()}
+    if "knowledge_bases" in existing:
+        conn.execute("UPDATE knowledge_bases SET default_sensitivity=1 WHERE default_sensitivity IS NULL")
+    if "documents" in existing:
+        conn.execute(
+            "UPDATE documents SET sensitivity=COALESCE("
+            "(SELECT k.default_sensitivity FROM knowledge_bases k WHERE k.id=documents.kb_id), 1) "
+            "WHERE sensitivity IS NULL"
+        )
     conn.commit()
 
 
@@ -424,17 +644,13 @@ def delete_kb(kb_id: int) -> int:
     return len(doc_ids)
 
 
-def entity_ids_in_kb(kb_id) -> set:
+def entity_ids_in_kb(kb_id, scope=None) -> set:
 
-    if not kb_id:
+    s = authz.narrow_scope(scope, kb_id)
+    if not s.kb_ids:
         return set()
-    rows = get_conn().execute(
-        "SELECT DISTINCT head_id AS id FROM relations WHERE doc_id IN "
-        "(SELECT id FROM documents WHERE kb_id=?) "
-        "UNION SELECT DISTINCT tail_id AS id FROM relations WHERE doc_id IN "
-        "(SELECT id FROM documents WHERE kb_id=?)",
-        (kb_id, kb_id),
-    ).fetchall()
+    sub, params = _visible_rel_endpoints_sql(scope, kb_id)
+    rows = get_conn().execute(f"SELECT DISTINCT id FROM ({sub})", tuple(params)).fetchall()
     return {r["id"] for r in rows}
 
 
@@ -484,28 +700,34 @@ def update_document(doc_id: int, **fields):
         conn.commit()
 
 
-    if "kb_id" in fields:
+    if "kb_id" in fields or "sensitivity" in fields:
         invalidate_search_cache()
 
 
-def list_documents(kb_id: int = None):
-    if kb_id is None:
-        rows = get_conn().execute(
-            "SELECT id,kb_id,filename,filetype,size,status,stage,error,chunk_count,triple_count,embed_tag,note_title,source_path,source_mtime,created_at "
-            "FROM documents ORDER BY id DESC"
-        ).fetchall()
-    else:
-        rows = get_conn().execute(
-            "SELECT id,kb_id,filename,filetype,size,status,stage,error,chunk_count,triple_count,embed_tag,note_title,source_path,source_mtime,created_at "
-            "FROM documents WHERE kb_id=? ORDER BY id DESC",
-            (kb_id,),
-        ).fetchall()
+def list_documents(kb_id: int = None, scope=None):
+    s = authz.narrow_scope(scope, kb_id)
+    cond, params = authz.doc_filter_sql(s, "d")
+    rows = get_conn().execute(
+        "SELECT d.id,d.kb_id,d.filename,d.filetype,d.size,d.status,d.stage,d.error,"
+        "d.chunk_count,d.triple_count,d.embed_tag,d.note_title,d.source_path,d.source_mtime,d.created_at "
+        "FROM documents d WHERE " + cond + " ORDER BY d.id DESC",
+        tuple(params),
+    ).fetchall()
     return [dict(r) for r in rows]
 
 
-def get_document(doc_id: int):
+def get_document(doc_id: int, scope=None):
     row = get_conn().execute("SELECT * FROM documents WHERE id=?", (doc_id,)).fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    if scope is None:
+        return dict(row)
+    cond, params = authz.doc_filter_sql(authz.resolve_scope(scope), "d")
+    visible = get_conn().execute(
+        "SELECT 1 FROM documents d WHERE d.id=? AND " + cond,
+        (doc_id, *params),
+    ).fetchone()
+    return dict(row) if visible else None
 
 
 def clear_doc_relations(doc_id: int):
@@ -531,6 +753,8 @@ def reset_document_for_reprocess(doc_id: int):
             "DELETE FROM feedback WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id=?)",
             (doc_id,),
         )
+        from . import bm25
+        bm25.delete_doc_chunks(conn, doc_id)
         conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
         conn.execute("DELETE FROM relations WHERE doc_id=?", (doc_id,))
 
@@ -566,6 +790,8 @@ def delete_document(doc_id: int):
             "DELETE FROM feedback WHERE chunk_id IN (SELECT id FROM chunks WHERE doc_id=?)",
             (doc_id,),
         )
+        from . import bm25
+        bm25.delete_doc_chunks(conn, doc_id)
         conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
         conn.execute("DELETE FROM relations WHERE doc_id=?", (doc_id,))
 
@@ -594,13 +820,17 @@ def delete_document(doc_id: int):
 
 def insert_chunks(doc_id: int, embed_tag: str, items):
 
+    from . import bm25
     with write_lock:
         conn = get_conn()
+        fts_rows = []
         for idx, text, vec in items:
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO chunks(doc_id,chunk_index,text,vector,embed_tag) VALUES(?,?,?,?,?)",
                 (doc_id, idx, text, vec.tobytes() if vec is not None else None, embed_tag),
             )
+            fts_rows.append((cur.lastrowid, text or ""))
+        bm25.index_chunks(conn, fts_rows)
         conn.commit()
     invalidate_search_cache()
 
@@ -611,41 +841,43 @@ def insert_chunks(doc_id: int, embed_tag: str, items):
 
 _VECTOR_CACHE = {}
 _VECTOR_CACHE_LOCK = threading.RLock()
-_DOC_KB = None
 
 
 def invalidate_search_cache():
-
-    global _DOC_KB
     with _VECTOR_CACHE_LOCK:
         _VECTOR_CACHE.clear()
-        _DOC_KB = None
 
 
-def _doc_kb_map():
-    global _DOC_KB
-    with _VECTOR_CACHE_LOCK:
-        if _DOC_KB is None:
-            rows = get_conn().execute("SELECT id, kb_id FROM documents").fetchall()
-            _DOC_KB = {r["id"]: r["kb_id"] for r in rows}
-        return _DOC_KB
+def doc_visible(doc_id, scope=None) -> bool:
+    """判断文档是否属于 scope 可见范围（含 kb_id 与 sensitivity 双重条件）。"""
+    cond, params = authz.doc_filter_sql(authz.resolve_scope(scope), "d")
+    return bool(get_conn().execute(
+        "SELECT 1 FROM documents d WHERE d.id=? AND " + cond, (doc_id, *params)
+    ).fetchone())
 
 
-def all_vectors(embed_tag: str, kb_id: int = None):
-
+def all_vectors(embed_tag: str, kb_id: int = None, scope=None):
+    """按 AccessScope 在 SQL 层前置过滤，再构建/命中按 scope.signature 隔离的向量缓存。"""
     import numpy as np
 
+    s = authz.narrow_scope(scope, kb_id)
+    if not s.kb_ids:
+        return [], [], [], None
+    cond, params = authz.doc_filter_sql(s, "d")
+    cache_key = (embed_tag, s.signature)
+
     with _VECTOR_CACHE_LOCK:
-        cached = _VECTOR_CACHE.get(embed_tag)
+        cached = _VECTOR_CACHE.get(cache_key)
         if cached is None:
             rows = get_conn().execute(
-                "SELECT id, text, doc_id, vector FROM chunks "
-                "WHERE vector IS NOT NULL AND embed_tag=? AND length(vector)>0",
-                (embed_tag,),
+                "SELECT c.id, c.text, c.doc_id, c.vector FROM chunks c "
+                "JOIN documents d ON d.id=c.doc_id "
+                "WHERE c.vector IS NOT NULL AND c.embed_tag=? AND length(c.vector)>0 AND "
+                + cond,
+                (embed_tag, *params),
             ).fetchall()
             if not rows:
                 return [], [], [], None
-
 
             valid, dim = [], 0
             for r in rows:
@@ -666,32 +898,16 @@ def all_vectors(embed_tag: str, kb_id: int = None):
             n = len(valid)
             ids = np.empty(n, dtype=np.int64)
             docs = np.empty(n, dtype=np.int64)
-            kb_arr = np.empty(n, dtype=np.int64)
             mat = np.empty((n, dim), dtype=np.float32)
             texts = [None] * n
-            doc_kb = _doc_kb_map()
             for i, (r, v) in enumerate(valid):
                 ids[i] = r["id"]
                 docs[i] = r["doc_id"]
                 texts[i] = r["text"]
-                kb = doc_kb.get(r["doc_id"])
-                kb_arr[i] = int(kb) if kb is not None else -1
                 mat[i] = v
-            cached = (ids, texts, docs, kb_arr, mat)
-            _VECTOR_CACHE[embed_tag] = cached
-
-        ids, texts, docs, kb_arr, mat = cached
-        if kb_id is None:
-            return ids, texts, docs, mat
-        idx = np.nonzero(kb_arr == int(kb_id))[0]
-        if idx.size == 0:
-            return [], [], [], None
-        return (
-            ids[idx],
-            [texts[i] for i in idx],
-            docs[idx],
-            mat[idx],
-        )
+            cached = (ids, texts, docs, mat)
+            _VECTOR_CACHE[cache_key] = cached
+        return cached
 
 
 
@@ -870,8 +1086,10 @@ def processed_chunk_ids(doc_id: int) -> set:
 
 def delete_doc_chunks(doc_id: int):
 
+    from . import bm25
     with write_lock:
         conn = get_conn()
+        bm25.delete_doc_chunks(conn, doc_id)
         conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
         conn.commit()
     invalidate_search_cache()
@@ -1010,14 +1228,18 @@ def resolve_note_links(kb_id: int = None) -> int:
     return len(updates)
 
 
-def note_backlinks(doc_id: int, limit: int = 20):
+def note_backlinks(doc_id: int, limit: int = 20, scope=None):
 
+    s = authz.resolve_scope(scope)
+    if not doc_visible(doc_id, s):
+        return []
+    cond, params = authz.doc_filter_sql(s, "d")
     rows = get_conn().execute(
         "SELECT l.id, l.src_doc_id, l.anchor, l.display, l.context, l.line_no, l.kind, "
         "       d.note_title AS src_title, d.filename AS src_filename "
         "FROM note_links l JOIN documents d ON d.id=l.src_doc_id "
-        "WHERE l.dst_doc_id=? ORDER BY l.id LIMIT ?",
-        (doc_id, limit),
+        "WHERE l.dst_doc_id=? AND " + cond + " ORDER BY l.id LIMIT ?",
+        (doc_id, *params, limit),
     ).fetchall()
     out = []
     for r in rows:
@@ -1034,29 +1256,38 @@ def note_backlinks(doc_id: int, limit: int = 20):
     return out
 
 
-def note_outlinks(doc_id: int, limit: int = 50):
+def note_outlinks(doc_id: int, limit: int = 50, scope=None):
 
+    s = authz.resolve_scope(scope)
+    if not doc_visible(doc_id, s):
+        return []
+    cond, params = authz.doc_filter_sql(s, "d")
     rows = get_conn().execute(
         "SELECT l.id, l.dst_title, l.dst_doc_id, l.anchor, l.display, l.kind, l.line_no, "
         "       d.note_title AS dst_doc_title "
         "FROM note_links l LEFT JOIN documents d ON d.id=l.dst_doc_id "
-        "WHERE l.src_doc_id=? ORDER BY l.id LIMIT ?",
-        (doc_id, limit),
+        "WHERE l.src_doc_id=? AND (l.dst_doc_id IS NULL OR " + cond + ") "
+        "ORDER BY l.id LIMIT ?",
+        (doc_id, *params, limit),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def note_outlinks_bulk(doc_ids, limit: int = 50) -> dict:
+def note_outlinks_bulk(doc_ids, limit: int = 50, scope=None) -> dict:
 
+    s = authz.resolve_scope(scope)
+    cond, params = authz.doc_filter_sql(s, "d")
+    visible_ids = [did for did in doc_ids if doc_visible(did, s)]
     out = {}
-    for part in in_batches(list(doc_ids), 400):
+    for part in in_batches(visible_ids, 400):
         marks = ",".join("?" * len(part))
         rows = get_conn().execute(
             "SELECT l.id, l.src_doc_id, l.dst_title, l.dst_doc_id, l.anchor, "
             "       l.display, l.kind, l.line_no, d.note_title AS dst_doc_title "
             "FROM note_links l LEFT JOIN documents d ON d.id=l.dst_doc_id "
-            f"WHERE l.src_doc_id IN ({marks}) ORDER BY l.src_doc_id, l.id",
-            tuple(part),
+            f"WHERE l.src_doc_id IN ({marks}) AND (l.dst_doc_id IS NULL OR " + cond + ") "
+            "ORDER BY l.src_doc_id, l.id",
+            tuple(part) + tuple(params),
         ).fetchall()
         for r in rows:
             lst = out.setdefault(r["src_doc_id"], [])
@@ -1065,36 +1296,38 @@ def note_outlinks_bulk(doc_ids, limit: int = 50) -> dict:
     return out
 
 
-def chunks_by_docs(doc_ids) -> dict:
+def chunks_by_docs(doc_ids, scope=None) -> dict:
 
+    s = authz.resolve_scope(scope)
+    cond, params = authz.doc_filter_sql(s, "d")
     out = {}
     for part in in_batches(list(doc_ids), 400):
         marks = ",".join("?" * len(part))
         for r in get_conn().execute(
-            f"SELECT id, doc_id, text FROM chunks WHERE doc_id IN ({marks}) "
-            f"ORDER BY doc_id, chunk_index", tuple(part)
+            "SELECT c.id, c.doc_id, c.text FROM chunks c "
+            "JOIN documents d ON d.id=c.doc_id "
+            f"WHERE c.doc_id IN ({marks}) AND " + cond + " ORDER BY c.doc_id, c.chunk_index",
+            tuple(part) + tuple(params),
         ).fetchall():
             out.setdefault(r["doc_id"], []).append((r["id"], r["text"] or ""))
     return out
 
 
-def notes_in_kb(kb_id: int = None):
+def notes_in_kb(kb_id: int = None, scope=None):
 
-    if kb_id is None:
-        rows = get_conn().execute(
-            "SELECT d.id AS doc_id, d.note_title, d.filename, d.note_meta, d.status, "
-            " (SELECT COUNT(*) FROM note_links l WHERE l.src_doc_id=d.id) AS outlinks, "
-            " (SELECT COUNT(*) FROM note_links l WHERE l.dst_doc_id=d.id) AS inlinks "
-            "FROM documents d WHERE d.note_title!='' ORDER BY inlinks DESC, d.id"
-        ).fetchall()
-    else:
-        rows = get_conn().execute(
-            "SELECT d.id AS doc_id, d.note_title, d.filename, d.note_meta, d.status, "
-            " (SELECT COUNT(*) FROM note_links l WHERE l.src_doc_id=d.id) AS outlinks, "
-            " (SELECT COUNT(*) FROM note_links l WHERE l.dst_doc_id=d.id) AS inlinks "
-            "FROM documents d WHERE d.note_title!='' AND d.kb_id=? ORDER BY inlinks DESC, d.id",
-            (kb_id,),
-        ).fetchall()
+    s = authz.narrow_scope(scope, kb_id)
+    cond, params = authz.doc_filter_sql(s, "d")
+    cond_s, params_s = authz.doc_filter_sql(s, "ds")
+    cond_t, params_t = authz.doc_filter_sql(s, "dt")
+    rows = get_conn().execute(
+        "SELECT d.id AS doc_id, d.note_title, d.filename, d.note_meta, d.status, "
+        " (SELECT COUNT(*) FROM note_links l JOIN documents dt ON dt.id=l.dst_doc_id "
+        "  WHERE l.src_doc_id=d.id AND " + cond_t + ") AS outlinks, "
+        " (SELECT COUNT(*) FROM note_links l JOIN documents ds ON ds.id=l.src_doc_id "
+        "  WHERE l.dst_doc_id=d.id AND " + cond_s + ") AS inlinks "
+        "FROM documents d WHERE d.note_title!='' AND " + cond + " ORDER BY inlinks DESC, d.id",
+        tuple(params_t) + tuple(params_s) + tuple(params),
+    ).fetchall()
     out = []
     for r in rows:
         try:
@@ -1114,57 +1347,51 @@ def notes_in_kb(kb_id: int = None):
     return out
 
 
-def unresolved_links(kb_id: int = None, limit: int = 50):
+def unresolved_links(kb_id: int = None, limit: int = 50, scope=None):
 
-    if kb_id is None:
-        rows = get_conn().execute(
-            "SELECT l.id,l.dst_title,d.note_title AS src_title,d.id AS src_doc_id "
-            "FROM note_links l JOIN documents d ON d.id=l.src_doc_id "
-            "WHERE l.dst_doc_id IS NULL ORDER BY l.id LIMIT ?",
-            (limit,),
-        ).fetchall()
-    else:
-        rows = get_conn().execute(
-            "SELECT l.id,l.dst_title,d.note_title AS src_title,d.id AS src_doc_id "
-            "FROM note_links l JOIN documents d ON d.id=l.src_doc_id "
-            "WHERE l.dst_doc_id IS NULL AND d.kb_id=? ORDER BY l.id LIMIT ?",
-            (kb_id, limit),
-        ).fetchall()
+    s = authz.narrow_scope(scope, kb_id)
+    cond, params = authz.doc_filter_sql(s, "d")
+    rows = get_conn().execute(
+        "SELECT l.id,l.dst_title,d.note_title AS src_title,d.id AS src_doc_id "
+        "FROM note_links l JOIN documents d ON d.id=l.src_doc_id "
+        "WHERE l.dst_doc_id IS NULL AND " + cond + " ORDER BY l.id LIMIT ?",
+        (*params, limit),
+    ).fetchall()
     return [dict(r) for r in rows]
 
 
-def note_link_stats(kb_id: int = None) -> dict:
+def note_link_stats(kb_id: int = None, scope=None) -> dict:
 
     conn = get_conn()
-    if kb_id is None:
-        notes = conn.execute("SELECT COUNT(*) c FROM documents WHERE note_title!=''").fetchone()["c"]
-        links = conn.execute("SELECT COUNT(*) c FROM note_links").fetchone()["c"]
-        resolved = conn.execute(
-            "SELECT COUNT(*) c FROM note_links WHERE dst_doc_id IS NOT NULL"
-        ).fetchone()["c"]
-    else:
-        notes = conn.execute(
-            "SELECT COUNT(*) c FROM documents WHERE note_title!='' AND kb_id=?", (kb_id,)
-        ).fetchone()["c"]
-        links = conn.execute(
-            "SELECT COUNT(*) c FROM note_links l JOIN documents d ON d.id=l.src_doc_id WHERE d.kb_id=?",
-            (kb_id,),
-        ).fetchone()["c"]
-        resolved = conn.execute(
-            "SELECT COUNT(*) c FROM note_links l JOIN documents d ON d.id=l.src_doc_id "
-            "WHERE l.dst_doc_id IS NOT NULL AND d.kb_id=?",
-            (kb_id,),
-        ).fetchone()["c"]
+    s = authz.narrow_scope(scope, kb_id)
+    cond, params = authz.doc_filter_sql(s, "d")
+    cond_s, params_s = authz.doc_filter_sql(s, "ds")
+    notes = conn.execute(
+        "SELECT COUNT(*) c FROM documents d WHERE d.note_title!='' AND " + cond,
+        tuple(params),
+    ).fetchone()["c"]
+    links = conn.execute(
+        "SELECT COUNT(*) c FROM note_links l JOIN documents d ON d.id=l.src_doc_id "
+        "JOIN documents ds ON ds.id=l.dst_doc_id WHERE " + cond + " AND " + cond_s,
+        tuple(params) + tuple(params_s),
+    ).fetchone()["c"]
+    all_links = conn.execute(
+        "SELECT COUNT(*) c FROM note_links l JOIN documents d ON d.id=l.src_doc_id "
+        "WHERE " + cond,
+        tuple(params),
+    ).fetchone()["c"]
     return {
         "notes": notes,
-        "links": links,
-        "resolved": resolved,
-        "unresolved": max(0, links - resolved),
+        "links": all_links,
+        "resolved": links,
+        "unresolved": max(0, all_links - links),
     }
 
 
-def note_chunks(doc_id: int, limit: int = 3):
+def note_chunks(doc_id: int, limit: int = 3, scope=None):
 
+    if scope is not None and not doc_visible(doc_id, scope):
+        return []
     rows = get_conn().execute(
         "SELECT id,chunk_index,text FROM chunks WHERE doc_id=? ORDER BY chunk_index LIMIT ?",
         (doc_id, limit),
@@ -1327,23 +1554,33 @@ def doc_entity_ids(doc_id: int, limit: int = 200) -> list:
     return [r["id"] for r in rows]
 
 
-def entity_evidence(entity_id: int, limit: int = 5, kb_id: int = None) -> list:
+def _visible_rel_endpoints_sql(scope, kb_id=None, r_alias: str = "r", d_alias: str = "d") -> tuple[str, list]:
+    """返回仅含可见关系端点的 UNION ALL 子查询及其参数。"""
+    eff = None if scope is None else authz.narrow_scope(scope, kb_id)
+    rjoin, cond, params = authz.relation_join_sql(eff, r_alias, d_alias)
+    sql = (
+        f"SELECT {r_alias}.head_id AS id FROM relations {r_alias} {rjoin} WHERE {cond} "
+        f"UNION ALL "
+        f"SELECT {r_alias}.tail_id AS id FROM relations {r_alias} {rjoin} WHERE {cond}"
+    )
+    return sql, list(params) * 2
+
+
+def entity_evidence(entity_id: int, limit: int = 5, kb_id: int = None, scope=None) -> list:
 
     conn = get_conn()
+    s = authz.narrow_scope(scope, kb_id)
     row = conn.execute("SELECT name FROM entities WHERE id=?", (entity_id,)).fetchone()
-    if not row:
+    if not row or not s.kb_ids:
         return []
-    kb_join, kb_where, kb_params = "", "", ()
-    if kb_id is not None:
-        kb_join = " JOIN documents d ON d.id=c.doc_id "
-        kb_where = " AND d.kb_id=? "
-        kb_params = (kb_id,)
+    cjoin, ccond, cparams = authz.chunk_join_sql(s, "c", "dc")
+    rjoin, rcond, rparams = authz.relation_join_sql(None if scope is None else s, "r", "dr")
     texts, seen = [], set()
     rows = conn.execute(
         "SELECT DISTINCT c.id, c.text FROM relations r "
-        "JOIN chunks c ON r.chunk_id=c.id " + kb_join +
-        "WHERE (r.head_id=? OR r.tail_id=?) " + kb_where + " LIMIT ?",
-        (entity_id, entity_id) + kb_params + (limit,),
+        "JOIN chunks c ON r.chunk_id=c.id " + cjoin + " " + rjoin +
+        " WHERE (r.head_id=? OR r.tail_id=?) AND " + rcond + " AND " + ccond + " LIMIT ?",
+        (entity_id, entity_id, *rparams, *cparams, limit),
     ).fetchall()
     for r in rows:
         if r["id"] not in seen:
@@ -1351,9 +1588,9 @@ def entity_evidence(entity_id: int, limit: int = 5, kb_id: int = None) -> list:
             texts.append(r["text"][:400])
     if len(texts) < limit:
         rows = conn.execute(
-            "SELECT c.id, c.text FROM chunks c " + kb_join +
-            "WHERE c.text LIKE ? ESCAPE '\\' " + kb_where + " LIMIT ?",
-            (f"%{like_escape(row['name'])}%",) + kb_params + (limit,),
+            "SELECT c.id, c.text FROM chunks c " + cjoin +
+            " WHERE c.text LIKE ? ESCAPE '\\' AND " + ccond + " LIMIT ?",
+            (f"%{like_escape(row['name'])}%", *cparams, limit),
         ).fetchall()
         for r in rows:
             if r["id"] not in seen:
@@ -1362,73 +1599,56 @@ def entity_evidence(entity_id: int, limit: int = 5, kb_id: int = None) -> list:
     return texts[:limit]
 
 
-def top_entity_ids(kb_id: int = None, limit: int = 5) -> list:
+def top_entity_ids(kb_id: int = None, limit: int = 5, scope=None) -> list:
 
-    if kb_id is None:
-        rows = get_conn().execute(
-            "SELECT id FROM entities WHERE id IN "
-            "(SELECT head_id FROM relations UNION SELECT tail_id FROM relations) "
-            "ORDER BY mention_count DESC, id LIMIT ?",
-            (limit,),
-        ).fetchall()
-    else:
-        sub = "(SELECT id FROM documents WHERE kb_id=?)"
-        rows = get_conn().execute(
-            "SELECT id FROM entities WHERE id IN ("
-            "  SELECT head_id FROM relations WHERE doc_id IN " + sub +
-            "  UNION SELECT tail_id FROM relations WHERE doc_id IN " + sub +
-            ") ORDER BY mention_count DESC, id LIMIT ?",
-            (kb_id, kb_id, limit),
-        ).fetchall()
+    s = authz.narrow_scope(scope, kb_id)
+    if not s.kb_ids:
+        return []
+    sub, params = _visible_rel_endpoints_sql(scope, kb_id)
+    rows = get_conn().execute(
+        f"SELECT id, COUNT(*) deg FROM ({sub}) GROUP BY id "
+        "ORDER BY deg DESC, id LIMIT ?",
+        (*params, limit),
+    ).fetchall()
     return [r["id"] for r in rows]
 
 
-def graph_stats(kb_id: int = None):
+def graph_stats(kb_id: int = None, scope=None):
     conn = get_conn()
-    if kb_id is None:
-        n = conn.execute("SELECT COUNT(*) c FROM entities").fetchone()["c"]
-        r = conn.execute("SELECT COUNT(*) c FROM relations").fetchone()["c"]
-        return {"entities": n, "relations": r}
-    sub = "(SELECT id FROM documents WHERE kb_id=?)"
+    s = authz.narrow_scope(scope, kb_id)
+    if not s.kb_ids:
+        return {"entities": 0, "relations": 0}
+    rjoin, cond, params = authz.relation_join_sql(None if scope is None else s, "r", "d")
     r = conn.execute(
-        f"SELECT COUNT(*) c FROM relations WHERE doc_id IN {sub}", (kb_id,)
+        "SELECT COUNT(*) c FROM relations r " + rjoin + " WHERE " + cond,
+        tuple(params),
     ).fetchone()["c"]
+    sub, eparams = _visible_rel_endpoints_sql(scope, kb_id)
     n = conn.execute(
-        f"SELECT COUNT(*) c FROM ("
-        f"SELECT head_id AS id FROM relations WHERE doc_id IN {sub} "
-        f"UNION SELECT tail_id AS id FROM relations WHERE doc_id IN {sub})",
-        (kb_id, kb_id),
+        f"SELECT COUNT(*) c FROM (SELECT id FROM ({sub}) GROUP BY id)",
+        tuple(eparams),
     ).fetchone()["c"]
     return {"entities": n, "relations": r}
 
 
-def graph_data(limit=300, query=None, kb_id: int = None):
+def graph_data(limit=300, query=None, kb_id: int = None, scope=None):
 
     conn = get_conn()
-    sub = "(SELECT id FROM documents WHERE kb_id=?)"
+    s = authz.narrow_scope(scope, kb_id)
+    if not s.kb_ids:
+        return {"nodes": [], "links": [], "categories": []}
+    rjoin, cond, params = authz.relation_join_sql(None if scope is None else s, "r", "d")
     if query:
-        ents = search_entities(query, limit=30)
+        ents = search_entities(query, limit=30, scope=s)
         ent_ids = {e["id"] for e in ents}
-        if kb_id is not None:
-            ent_ids &= entity_ids_in_kb(kb_id)
-
-
         neigh = set()
         for part in in_batches(list(ent_ids), 400):
             m2 = ",".join("?" * len(part))
-            if kb_id is None:
-                rows = conn.execute(
-                    f"SELECT head_id,tail_id FROM relations "
-                    f"WHERE head_id IN ({m2}) OR tail_id IN ({m2}) LIMIT 3000",
-                    tuple(part) * 2,
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"SELECT head_id,tail_id FROM relations "
-                    f"WHERE (head_id IN ({m2}) OR tail_id IN ({m2})) "
-                    f"AND doc_id IN {sub} LIMIT 3000",
-                    tuple(part) * 2 + (kb_id,),
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT r.head_id,r.tail_id FROM relations r {rjoin} "
+                f"WHERE (r.head_id IN ({m2}) OR r.tail_id IN ({m2})) AND {cond} LIMIT 3000",
+                tuple(part) * 2 + tuple(params),
+            ).fetchall()
             for r in rows:
                 if r["head_id"] is not None:
                     neigh.add(r["head_id"])
@@ -1437,21 +1657,11 @@ def graph_data(limit=300, query=None, kb_id: int = None):
         extra = sorted(x for x in neigh if x is not None and x not in ent_ids)
         ent_ids |= set(extra[:max(0, MAX_GRAPH_ENTITIES - len(ent_ids))])
     else:
-        if kb_id is None:
-            rows = conn.execute(
-                "SELECT e.id, COUNT(r.id)+0 AS deg FROM entities e "
-                "LEFT JOIN relations r ON r.head_id=e.id OR r.tail_id=e.id "
-                "GROUP BY e.id ORDER BY deg DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT e.id, COUNT(r.id)+0 AS deg FROM entities e "
-                "JOIN relations r ON r.head_id=e.id OR r.tail_id=e.id "
-                f"WHERE r.doc_id IN {sub} "
-                "GROUP BY e.id ORDER BY deg DESC LIMIT ?",
-                (kb_id, limit),
-            ).fetchall()
+        sub, eparams = _visible_rel_endpoints_sql(scope, kb_id)
+        rows = conn.execute(
+            f"SELECT id, COUNT(*) deg FROM ({sub}) GROUP BY id ORDER BY deg DESC, id LIMIT ?",
+            (*eparams, limit),
+        ).fetchall()
         ent_ids = {r["id"] for r in rows}
 
     if not ent_ids:
@@ -1465,20 +1675,11 @@ def graph_data(limit=300, query=None, kb_id: int = None):
     ).fetchall()
     ent_map = {r["id"]: r for r in ents}
 
-    if kb_id is None:
-        links = conn.execute(
-            f"SELECT head_id,tail_id,relation,inferred,kind FROM relations "
-            f"WHERE head_id IN ({marks}) AND tail_id IN ({marks}) LIMIT 1500",
-            tuple(ent_ids) * 2,
-        ).fetchall()
-    else:
-        links = conn.execute(
-            f"SELECT head_id,tail_id,relation,inferred,kind FROM relations "
-            f"WHERE head_id IN ({marks}) AND tail_id IN ({marks}) "
-            f"AND doc_id IN {sub} LIMIT 1500",
-            tuple(ent_ids) * 2 + (kb_id,),
-        ).fetchall()
-
+    links = conn.execute(
+        f"SELECT r.head_id,r.tail_id,r.relation,r.inferred,r.kind FROM relations r {rjoin} "
+        f"WHERE r.head_id IN ({marks}) AND r.tail_id IN ({marks}) AND {cond} LIMIT 1500",
+        tuple(ent_ids) * 2 + tuple(params),
+    ).fetchall()
 
     cats = sorted({(r["type"] or "其他") for r in ents})
     cat_index = {c: i for i, c in enumerate(cats)}
@@ -1518,56 +1719,65 @@ def graph_data(limit=300, query=None, kb_id: int = None):
     }
 
 
-def entity_detail(entity_id: int, kb_id: int = None):
+def entity_detail(entity_id: int, kb_id: int = None, scope=None):
 
     conn = get_conn()
+    s = authz.narrow_scope(scope, kb_id)
+    if not s.kb_ids:
+        return None
     e = conn.execute("SELECT id,name,type,description,mention_count FROM entities WHERE id=?", (entity_id,)).fetchone()
     if not e:
         return None
-    sql = (
+    rjoin, cond, params = authz.relation_join_sql(None if scope is None else s, "r", "d")
+    rels = conn.execute(
         "SELECT r.relation, r.chunk_id, r.inferred, he.name hname, te.name tname "
-        "FROM relations r JOIN entities he ON r.head_id=he.id JOIN entities te ON r.tail_id=te.id "
-        "WHERE (r.head_id=? OR r.tail_id=?)"
-    )
-    params = [entity_id, entity_id]
-    if kb_id is not None:
-        sql += " AND r.doc_id IN (SELECT id FROM documents WHERE kb_id=?)"
-        params.append(kb_id)
-    rels = conn.execute(sql + " LIMIT 100", tuple(params)).fetchall()
+        "FROM relations r " + rjoin + " "
+        "JOIN entities he ON r.head_id=he.id JOIN entities te ON r.tail_id=te.id "
+        "WHERE (r.head_id=? OR r.tail_id=?) AND " + cond + " LIMIT 100",
+        (*params, entity_id, entity_id),
+    ).fetchall()
+    if not rels:
+        return None
+    evidence = " ".join(entity_evidence(entity_id, limit=30, scope=s)).lower()
+    aliases = [a for a in entity_aliases_list(entity_id) if a.lower() in evidence]
     return {
         "entity": dict(e),
         "relations": [dict(r) for r in rels],
-        "aliases": entity_aliases_list(entity_id),
+        "aliases": aliases,
     }
 
 
-def search_entities(query: str, limit=30):
+def search_entities(query: str, limit=30, scope=None):
 
     conn = get_conn()
+    s = authz.resolve_scope(scope)
     q = query.strip()
-    if not q:
+    if not q or not s.kb_ids:
         return []
 
-
     needle = q.lower()
+    rjoin, cond, params = authz.relation_join_sql(None if scope is None else s, "r", "d")
     rows = conn.execute(
         "SELECT DISTINCT e.id, e.name, e.type, e.mention_count FROM entities e "
         "LEFT JOIN entity_aliases a ON a.entity_id=e.id "
-        "WHERE instr(lower(e.name), ?) > 0 OR instr(?, lower(e.name)) > 0 "
-        "   OR instr(lower(a.alias), ?) > 0 OR instr(?, lower(a.alias)) > 0 "
+        "WHERE (instr(lower(e.name), ?) > 0 OR instr(?, lower(e.name)) > 0 "
+        "   OR instr(lower(a.alias), ?) > 0 OR instr(?, lower(a.alias)) > 0) "
+        "AND EXISTS (SELECT 1 FROM relations r " + rjoin +
+        " WHERE (r.head_id=e.id OR r.tail_id=e.id) AND " + cond + ") "
         "ORDER BY e.mention_count DESC LIMIT ?",
-        (needle, needle, needle, needle, limit),
+        (needle, needle, needle, needle, *params, limit),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
 
 
-def create_chat(title="新对话", kb_id: int = None) -> int:
+def create_chat(title="新对话", kb_id: int = None, user_id: int = None) -> int:
     with write_lock:
         conn = get_conn()
         cur = conn.execute(
-            "INSERT INTO chats(kb_id,title,created_at) VALUES(?,?,?)", (kb_id, title, time.time())
+            "INSERT INTO chats(kb_id,title,user_id,created_at) VALUES(?,?,?,?)",
+            (kb_id, title, user_id, time.time()),
         )
         conn.commit()
         return cur.lastrowid
@@ -1575,16 +1785,31 @@ def create_chat(title="新对话", kb_id: int = None) -> int:
 
 def get_chat(chat_id: int):
     row = get_conn().execute(
-        "SELECT id,kb_id,title,created_at FROM chats WHERE id=?", (chat_id,)
+        "SELECT id,kb_id,title,user_id,created_at FROM chats WHERE id=?", (chat_id,)
     ).fetchone()
     return dict(row) if row else None
 
 
-def list_chats():
-    rows = get_conn().execute(
-        "SELECT c.id,c.kb_id,c.title,c.created_at,kb.name AS kb_name FROM chats c "
-        "LEFT JOIN knowledge_bases kb ON c.kb_id=kb.id ORDER BY c.id DESC LIMIT 100"
-    ).fetchall()
+def list_chats(user_id: int | None = None, scope=None, include_all: bool = False):
+    """按会话所有者过滤；传 scope 时同时要求会话关联知识库可读。"""
+    sql = (
+        "SELECT c.id,c.kb_id,c.title,c.user_id,c.created_at,kb.name AS kb_name FROM chats c "
+        "LEFT JOIN knowledge_bases kb ON c.kb_id=kb.id WHERE 1=1"
+    )
+    params = []
+    if user_id is not None and not include_all:
+        sql += " AND c.user_id=?"
+        params.append(user_id)
+    if scope is not None:
+        s = authz.resolve_scope(scope)
+        if not s.kb_ids:
+            return []
+        ids = sorted(int(x) for x in s.kb_ids)
+        marks = ",".join("?" for _ in ids)
+        sql += f" AND (c.kb_id IS NULL OR kb.id IN ({marks}))"
+        params.extend(ids)
+    sql += " ORDER BY c.id DESC LIMIT 100"
+    rows = get_conn().execute(sql, tuple(params)).fetchall()
     return [dict(r) for r in rows]
 
 

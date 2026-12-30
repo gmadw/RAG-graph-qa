@@ -176,6 +176,13 @@ def main() -> None:
 
         sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+    from app import auth
+    try:
+        auth.check_listen_guard(args.host)
+    except auth.InsecureListenError as e:
+        print(f"[启动拒绝] {e}", file=sys.stderr)
+        raise SystemExit(2)
+
     if args.diag:
         import tempfile
 

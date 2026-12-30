@@ -1,0 +1,11 @@
+{
+  "confirmed": false,
+  "note": "占位基线：须在真实语料上用 >=120 条人工标注 golden 跑出实测值，人工确认后把 confirmed 改为 true 并锁入 Git；在此之前 gate.py 一律拒绝放行。",
+  "metrics": {
+    "recall@6": 0.85,
+    "doc_recall@6": 0.90,
+    "mrr@10": 0.70,
+    "citation_support_rate": 0.95,
+    "p95_latency_ms": 0
+  }
+}

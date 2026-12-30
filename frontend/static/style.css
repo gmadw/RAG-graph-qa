@@ -887,3 +887,42 @@ textarea {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+/* 团队模式登录 / 初始化壳 */
+.auth-chip {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 10px 12px; border-top: 1px solid var(--border); color: var(--text-2);
+  font-size: 12px;
+}
+.auth-chip .ac-info { display: flex; flex-direction: column; min-width: 0; }
+.auth-chip .ac-role { color: var(--muted); font-size: 11px; }
+.auth-overlay {
+  position: fixed; inset: 0; z-index: 1000;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(7, 10, 15, .82); backdrop-filter: blur(6px);
+}
+.auth-overlay[hidden], .auth-chip[hidden], .auth-card form[hidden] { display: none !important; }
+.auth-card {
+  width: min(380px, calc(100vw - 32px)); padding: 26px 24px;
+  background: var(--panel); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-2);
+}
+.auth-title { font-size: 18px; font-weight: 650; color: var(--text); }
+.auth-sub { margin: 6px 0 18px; color: var(--muted); font-size: 12px; }
+.auth-card label { display: block; margin: 12px 0 6px; color: var(--text-2); font-size: 12px; }
+.auth-card input {
+  width: 100%; padding: 9px 11px; color: var(--text);
+  background: var(--bg-inset); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); font: inherit; outline: none;
+}
+.auth-card input:focus { border-color: var(--accent); box-shadow: var(--ring); }
+.auth-card button[type="submit"] {
+  width: 100%; margin-top: 18px; padding: 10px; border: 0;
+  border-radius: var(--radius-sm); background: var(--accent);
+  color: #fff; font: inherit; font-weight: 600; cursor: pointer;
+}
+.auth-card button[type="submit"]:hover { background: var(--accent-hover); }
+.auth-err {
+  margin-top: 12px; padding: 8px 10px; border-radius: var(--radius-sm);
+  background: rgba(248, 113, 113, .12); color: var(--red); font-size: 12px;
+}

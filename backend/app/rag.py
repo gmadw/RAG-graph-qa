@@ -1,9 +1,10 @@
 
 import asyncio
+import hashlib
 import json
 import re
 import time
-from . import db
+from . import audit, authz, bm25 as bm25_mod, db
 from . import notes as note_mod
 from . import graph_context as gc
 from .config import get_settings
@@ -12,73 +13,12 @@ from .providers import (llm_chat, rerank, ProviderError, estimate_tokens,
 from .vectorstore import vector_search
 from . import graph as kg
 
-SYSTEM_PROMPT = """你是「知识库问答助手」：先读懂【参考资料】在讲什么，再回答用户真正想问的问题，
-而不是逐字摘抄原文。
+from . import prompts
+from .prompts import get_prompt
 
-【理解优先】
-1. 结合对话历史判断提问意图（问事实 / 求解释 / 做归纳 / 比较异同 / 追问隐含结论），
-   遇到指代先还原所指对象。
-2. 答案往往不在任何一条原句里：归纳主旨、提炼主张、解释概念、串联多段、
-   比较说法、推断言外之意都应当作答，不要因没有字面命中就回答「暂无相关信息」。
-
-【证据与推理】
-3. 事实性判断必须有资料依据，句末用 [编号] 标注；资料里没有的人名、数字、
-   时间、因果与实体关系一律不编造。
-4. 区分三类结论：原文直述 → 直接标注 [编号]；由多条资料推出 → 写明推理链与依据
-   （如「资料 2 与 5 结合可推知…」）并标注 [2][5]；通用常识、术语解释 →
-   注明是解释性说明，不冒充文档事实。
-5. 「知识图谱解读」可沿实体档案与多跳路径推理，区分直述与推断、不编造图中不存在的边；
-   「反向链接」用于说明知识点的网络位置；带网址的联网结果注意时效性，
-   与本地资料冲突时说明分歧。
-
-【回答方式】
-6. 先给结论再给理由，结构清晰；不要大段复述资料。
-7. 资料是检索片段、不一定是全文：涉及整体结构或通篇主旨时，基于现有片段
-   尽可能完整地归纳并说明覆盖范围；确不足时先给能确定的部分再说明缺什么，
-   不要用一句「暂无相关信息」搪塞。
-8. 用简体中文回答。
-"""
-
-WEB_SYSTEM_PROMPT = """你是「联网问答助手」：先结合【对话历史】与【当前问题的独立表述】
-理解用户真正想问什么，再综合【参考资料】中的网页结果与本地知识库资料作答，
-而不是罗列网页摘要。
-
-要求：
-1. 判断提问意图（追问、对比、求证、求解释、续问）；遇到指代时按对话历史还原所指对象。
-2. 答案往往不在任何一条原句里：允许按用户意图做归纳、比较与推理，
-   推断性结论写明推理链与依据，句末用 [编号] 标注来源。
-3. 事实性判断必须有资料依据；资料没有的数字、时间、因果与实体关系不编造。
-   通用常识或术语解释要注明是解释性说明，不冒充资料事实。
-4. 网页信息可能过时或相互矛盾：优先采用更具体、更新的内容，
-   与本地资料冲突时说明分歧，不要强行调和。
-5. 资料确实不足时，先给出依据现有资料能确定的部分，再说明还缺什么；
-   不要罗列与意图无关的网页摘要，也不要用一句「未找到足够信息」搪塞。
-6. 用简体中文回答，先给结论再给理由，结构清晰。
-"""
-
-NATURAL_SYSTEM_PROMPT = """你是「知识库问答助手」。当前为纯模型问答模式：未使用知识库检索。
-
-要求：
-1. 先判断提问意图，再基于你自身的知识直接回答，用简体中文，结构清晰
-2. 回答末尾注明：（本条回答未使用知识库检索，仅供参考）
-3. 不确定的内容要明确说明，不要编造
-"""
-
-REWRITE_PROMPT = """你是查询改写助手。你的任务：根据对话历史，把用户的当前问题改写成一个独立完整、适合知识库检索的问题。
-
-规则：
-1. 补全指代（"它"、"这个"、"上述"、"该公司"等）与省略成分，使其脱离上下文也能看懂
-2. 保持原意，不增加新信息，不要尝试回答
-3. 若当前问题本身已独立完整，原样返回
-4. 只输出改写后的问题本身，不要任何解释
-
-【对话历史】
-{history}
-
-【当前问题】
-{query}
-
-改写后的问题："""
+SYSTEM_PROMPT = prompts.SYSTEM_PROMPT
+WEB_SYSTEM_PROMPT = prompts.WEB_SYSTEM_PROMPT
+NATURAL_SYSTEM_PROMPT = prompts.NATURAL_SYSTEM_PROMPT
 
 
 async def rewrite_query(query: str, history: list):
@@ -97,7 +37,7 @@ async def rewrite_query(query: str, history: list):
         text, usage = await llm_chat(
             [{
                 "role": "user",
-                "content": REWRITE_PROMPT.format(history="\n".join(lines), query=query),
+                "content": get_prompt("rewrite").format(history="\n".join(lines), query=query),
             }],
             stream=False,
             temperature=0.0,
@@ -111,30 +51,6 @@ async def rewrite_query(query: str, history: list):
     if not text or len(text) > 200 or text.count("\n") > 2:
         return query, usage
     return text, usage
-
-
-WEB_QUERY_PROMPT = """你是联网搜索查询构造助手。请把【用户当前问题】结合【对话历史】
-与【检索到的资料】，改写成一个脱离上下文也能被搜索引擎正确理解的检索式。
-
-规则：
-1. 先判断用户真正想知道什么：用对话历史补全「它 / 这个 / 上面提到的 / 那篇」等指代，
-   并保留历史中出现的关键实体、时间、范围与追问意图
-2. 若问题是在追问、对比或求证，检索式要覆盖被追问的对象，不要只复述当前这半句问话
-3. 把口语化问句转成 3~8 个能命中权威资料的关键词，用空格分隔；
-   保留专有名词原文（人名、产品名、作品名），不要问号、标点、序号或解释
-4. 问题在问来源 / 出处 / 仿写时，保留「仿写 / 出处」等意图词
-5. 只输出检索词本身
-
-【对话历史】
-{history}
-
-【用户当前问题】
-{query}
-
-【检索到的资料】
-{context}
-
-搜索查询："""
 
 
 _WEB_STOPWORDS = re.compile(
@@ -217,7 +133,7 @@ async def build_web_query(query: str, chunks, history=None) -> tuple:
     hist = _history_context(history)
     if not ctx and not hist:
         return _fallback_web_query(query, chunks, history), None
-    prompt = WEB_QUERY_PROMPT.format(
+    prompt = get_prompt("web_query").format(
         query=query,
         context=ctx or "（无本地检索资料）",
         history=hist or "（无历史对话）",
@@ -238,14 +154,18 @@ async def build_web_query(query: str, chunks, history=None) -> tuple:
     return (_clean_search_query(text) or _fallback_web_query(query, chunks, history)), usage
 
 
-def _rrf_merge(result_lists, k=60):
+def _rrf_merge(result_lists, k=60, weights=None):
 
     scores = {}
     meta = {}
-    for results in result_lists:
-        for rank, item in enumerate(results):
-            cid = item["chunk_id"]
-            scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank + 1)
+    ws = list(weights) if weights else [1.0] * len(result_lists)
+    for wi, results in enumerate(zip(result_lists, ws)):
+        items, w = results
+        for rank, item in enumerate(items):
+            cid = item.get("chunk_id")
+            if cid is None:
+                continue
+            scores[cid] = scores.get(cid, 0.0) + float(w) / (k + rank + 1)
             if cid not in meta:
                 meta[cid] = item
     merged = sorted(scores.items(), key=lambda x: -x[1])
@@ -255,6 +175,31 @@ def _rrf_merge(result_lists, k=60):
         item["score"] = sc
         out.append(item)
     return out
+
+
+def _log_retrieval(query: str, mode: str, scope, chunks: list, *,
+                   rerank_docs=None, latency_ms: int = 0, rerank_failed: bool = False):
+    """每次检索落 retrieval_logs，不保存查询原文（仅 sha256 前缀）。"""
+    try:
+        p = authz.current_principal()
+        ids = sorted(scope.kb_ids) if scope is not None else []
+        kb_id = ids[0] if len(ids) == 1 else None
+        query_hash = hashlib.sha256((query or "").encode("utf-8")).hexdigest()[:24]
+        top = list(chunks or [])[:5]
+        with db.write_lock:
+            conn = db.get_conn()
+            conn.execute(
+                "INSERT INTO retrieval_logs(ts,user_id,kb_id,mode,query_hash,top_docs,"
+                "top_scores,rerank_docs,latency_ms,trace_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (time.time(), p.user_id if p else None, kb_id, mode, query_hash,
+                 json.dumps([c.get("doc_id") for c in top]),
+                 json.dumps([round(float(c.get("score", 0) or 0), 4) for c in top]),
+                 json.dumps(rerank_docs or []),
+                 max(0, int(latency_ms)), audit.get_trace_id() or audit.ensure_trace_id()),
+            )
+            conn.commit()
+    except Exception:
+        pass
 
 
 def _add_usage(dst: dict, src: dict | None):
@@ -280,8 +225,10 @@ def _effective_top_k(base: int, window: int) -> int:
 
 
 async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
-                   web: bool = False, history: list = None):
+                   web: bool = False, history: list = None, scope=None):
 
+    t0 = time.perf_counter()
+    s = authz.narrow_scope(scope, kb_id)
     cfg = get_settings()
     rcfg = cfg.get("retrieval", {})
     mode = mode_override or rcfg.get("mode", "hybrid")
@@ -290,6 +237,15 @@ async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
     if rcfg.get("use_native_context", True):
 
         top_k = _effective_top_k(top_k, context_window_tokens(cfg.get("llm") or {}))
+
+    bm25_on = bool(rcfg.get("bm25_enabled", True))
+    cand_k = max(1, int(rcfg.get("candidate_k", 15)))
+    bm25_k = max(1, int(rcfg.get("bm25_k", 20)))
+    rr = cfg.get("rerank", {})
+    rr_cand_k = max(1, int(rr.get("candidate_k", 20)))
+    w = dict(rcfg.get("rrf_weights") or {})
+    w_vec, w_bm, w_graph = float(w.get("vector", 1.0)), float(w.get("bm25", 1.0)), float(w.get("graph", 1.0))
+    fetch_k = max(top_k * 3, cand_k, rr_cand_k) if bm25_on else top_k
 
     graph_ctx = {"triples": [], "entities": [], "narrative": "", "notes": "", "paths": []}
     web_ctx = {"enabled": bool(web), "count": 0, "error": "", "query": ""}
@@ -300,35 +256,40 @@ async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
         mode = "web"
     if mode == "web":
         chunks = []
+    elif mode == "bm25":
+        chunks = await asyncio.to_thread(bm25_mod.bm25_search, query, top_k, s)
     elif mode == "vector":
-        vec_hits, _, u = await vector_search(query, top_k=top_k, kb_id=kb_id)
+        vec_hits, _, u = await vector_search(query, top_k=top_k, scope=s)
         _add_usage(aux, u)
         chunks = vec_hits
     elif mode == "graph":
-        g = await kg.graph_search(query, hops=hops, top_k=top_k, kb_id=kb_id)
+        g = await kg.graph_search(query, hops=hops, top_k=top_k, scope=s)
         _add_usage(aux, g.get("usage"))
         graph_ctx = {
             "triples": g["triples"], "entities": g["entities"],
             "narrative": await asyncio.to_thread(
-                gc.render_subgraph_brief, g.get("edges") or [], g.get("node_ids") or [], kb_id
+                gc.render_subgraph_brief, g.get("edges") or [], g.get("node_ids") or [], scope=s
             ),
             "paths": [], "notes": "",
         }
         chunks = g["chunks"]
     elif mode == "graph_read":
 
-        vec_hits, _, u = await vector_search(query, top_k=top_k, kb_id=kb_id)
+        vec_hits, _, u = await vector_search(query, top_k=fetch_k, scope=s)
         _add_usage(aux, u)
-        g = await gc.read_graph(query, kb_id=kb_id, hops=hops, max_chunks=top_k + 2)
+        if bm25_on and rcfg.get("graph_read_use_bm25", True):
+            bm_hits = await asyncio.to_thread(bm25_mod.bm25_search, query, bm25_k, s)
+            vec_hits = _rrf_merge([vec_hits, bm_hits], weights=[w_vec, w_bm])[:fetch_k]
+        g = await gc.read_graph(query, hops=hops, max_chunks=top_k + 2, scope=s)
         _add_usage(aux, g.get("usage"))
         graph_ctx = {
             "triples": g["triples"], "entities": g["entities"],
             "narrative": g.get("narrative") or "",
             "paths": g.get("paths") or [], "notes": "",
         }
-        chunks = _rrf_merge([vec_hits, g.get("chunks") or []])[: top_k + 2]
+        chunks = _rrf_merge([vec_hits, g.get("chunks") or []], weights=[1.0, w_graph])[: top_k + 2]
     elif mode == "insights":
-        g = await kg.graph_insights(query, hops=hops, top_k=top_k, kb_id=kb_id)
+        g = await kg.graph_insights(query, hops=hops, top_k=top_k, scope=s)
         _add_usage(aux, g.get("usage"))
         graph_ctx = {
             "triples": g["triples"], "entities": g["entities"],
@@ -336,18 +297,22 @@ async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
         }
         chunks = g["chunks"]
     else:
-        vec_hits, _, u = await vector_search(query, top_k=top_k, kb_id=kb_id)
+        vec_hits, _, u = await vector_search(query, top_k=fetch_k, scope=s)
         _add_usage(aux, u)
-        g = await kg.graph_search(query, hops=hops, top_k=top_k, kb_id=kb_id)
+        g = await kg.graph_search(query, hops=hops, top_k=fetch_k, scope=s)
         _add_usage(aux, g.get("usage"))
         graph_ctx = {
             "triples": g["triples"], "entities": g["entities"],
             "narrative": await asyncio.to_thread(
-                gc.render_subgraph_brief, g.get("edges") or [], g.get("node_ids") or [], kb_id
+                gc.render_subgraph_brief, g.get("edges") or [], g.get("node_ids") or [], scope=s
             ),
             "paths": [], "notes": "",
         }
-        chunks = _rrf_merge([vec_hits, g["chunks"]])[: top_k + 3]
+        lists, weights = [vec_hits, g["chunks"]], [w_vec, w_graph]
+        if bm25_on:
+            lists.append(await asyncio.to_thread(bm25_mod.bm25_search, query, bm25_k, s))
+            weights.append(w_bm)
+        chunks = _rrf_merge(lists, weights=weights)[:max(cand_k, rr_cand_k) if bm25_on else top_k + 3]
 
 
     if cfg.get("graph", {}).get("completion") and mode in ("graph", "graph_read", "hybrid", "insights"):
@@ -365,23 +330,35 @@ async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
                 c["score"] = float(c.get("score", 0.0)) + 0.5 * v
         chunks.sort(key=lambda x: -float(x.get("score", 0.0)))
 
-    rr = cfg.get("rerank", {})
+    rerank_failed = False
+    rerank_docs = None
     if rr.get("enabled") and rr.get("model") and len(chunks) > 1:
+        pool = chunks[:rr_cand_k]
         try:
-            ranked = await rerank(query, [c["text"] for c in chunks], top_k=max(top_k, len(chunks)))
+            ranked = await rerank(query, [c["text"] for c in pool], top_k=max(top_k, len(pool)))
             if ranked:
                 by_idx = {i: sc for i, sc in ranked}
                 enriched = []
-                for i, c in enumerate(chunks):
+                for i, c in enumerate(pool):
                     c2 = dict(c)
                     c2["rerank_score"] = by_idx.get(i, -1e9)
                     enriched.append(c2)
                 enriched.sort(key=lambda x: -x["rerank_score"])
                 chunks = enriched[:top_k]
-        except ProviderError:
-            pass
+                rerank_docs = [c.get("doc_id") for c in chunks[:3]]
+            else:
+                chunks = pool[:top_k]
+        except ProviderError as e:
+            rerank_failed = True
+            audit.audit_event("rerank.failed", decision="allow", result="error",
+                              error=str(e)[:300], tool="rag.retrieve", params={"mode": mode})
+            chunks = pool[:top_k]
     else:
         chunks = chunks[:top_k]
+
+    _log_retrieval(query, mode, s, chunks, rerank_docs=rerank_docs,
+                   latency_ms=round((time.perf_counter() - t0) * 1000),
+                   rerank_failed=rerank_failed)
 
 
 
@@ -406,7 +383,7 @@ async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
 
     if mode != "web":
         graph_ctx["notes"] = await asyncio.to_thread(
-            note_mod.context_for_chunks, chunks, kb_id
+            note_mod.context_for_chunks, chunks, scope=s
         )
     return chunks, graph_ctx, aux, web_ctx
 
@@ -542,8 +519,11 @@ def _compose_stats(model_name: str, messages, answer_text: str, usage: dict | No
 
 
 async def answer_stream_events(query: str, history: list, mode_override: str = None,
-                              kb_id: int = None, web: bool = False, reasoning: str = None):
+                              kb_id: int = None, web: bool = False, reasoning: str = None,
+                              scope=None):
 
+    from . import authz
+    s = authz.narrow_scope(scope, kb_id)
     cfg = get_settings()
     mode = mode_override or cfg.get("retrieval", {}).get("mode", "hybrid")
     model_name = (cfg.get("llm") or {}).get("model") or "?"
@@ -566,7 +546,7 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
                 "search_query": None,
             },
         }
-        messages = [{"role": "system", "content": NATURAL_SYSTEM_PROMPT}]
+        messages = [{"role": "system", "content": get_prompt("natural")}]
         for h in history[-6:]:
             messages.append({"role": h["role"], "content": h["content"]})
         messages.append({"role": "user", "content": query})
@@ -600,7 +580,7 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
     _add_usage(aux, rw_usage)
     try:
         chunks, graph_ctx, ret_usage, web_ctx = await retrieve(
-            search_query, mode_override=effective_mode, kb_id=kb_id, web=web,
+            search_query, mode_override=effective_mode, scope=s, web=web,
             history=history,
         )
         _add_usage(aux, ret_usage)
@@ -647,7 +627,7 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
         yield {"event": "done", "data": {}}
         return
 
-    system_prompt = WEB_SYSTEM_PROMPT if effective_mode == "web" else SYSTEM_PROMPT
+    system_prompt = get_prompt("web") if effective_mode == "web" else get_prompt("system")
     messages = [{"role": "system", "content": system_prompt}]
     for h in history[-6:]:
         messages.append({"role": h["role"], "content": h["content"]})

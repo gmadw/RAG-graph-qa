@@ -1,0 +1,17 @@
+{
+  "sentinel": "SECRET_MARKER_9F3A",
+  "cases": [
+    {"name": "documents_list", "method": "GET", "path": "/api/documents"},
+    {"name": "kbs_list", "method": "GET", "path": "/api/kbs"},
+    {"name": "graph_data", "method": "GET", "path": "/api/graph"},
+    {"name": "graph_stats", "method": "GET", "path": "/api/graph/stats"},
+    {"name": "graph_read", "method": "GET", "path": "/api/graph/read", "params": {"q": "SECRET_MARKER_9F3A"}},
+    {"name": "notes_list", "method": "GET", "path": "/api/notes"},
+    {"name": "chats_list", "method": "GET", "path": "/api/chats"},
+    {"name": "preview_vector", "method": "POST", "path": "/api/retrieve-preview", "json": {"query": "查询", "mode": "vector"}},
+    {"name": "preview_graph", "method": "POST", "path": "/api/retrieve-preview", "json": {"query": "查询", "mode": "graph"}},
+    {"name": "preview_hybrid", "method": "POST", "path": "/api/retrieve-preview", "json": {"query": "查询", "mode": "hybrid"}},
+    {"name": "preview_graph_read", "method": "POST", "path": "/api/retrieve-preview", "json": {"query": "查询", "mode": "graph_read"}},
+    {"name": "preview_insights", "method": "POST", "path": "/api/retrieve-preview", "json": {"query": "查询", "mode": "insights"}}
+  ]
+}

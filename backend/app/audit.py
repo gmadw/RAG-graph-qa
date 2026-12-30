@@ -1,0 +1,256 @@
+"""Append-only 审计基座：12 字段、参数脱敏、trace_id 上下文、哈希链与 JSONL 导出。
+
+写入在 db.write_lock 内串行执行，prev_hash 取自链尾，entry_hash = sha256(prev_hash + canonical)。
+数据库触发器禁止 UPDATE/DELETE，篡改只能通过直接写文件绕过，verify_chain 可检出。
+"""
+
+from __future__ import annotations
+
+import contextvars
+import hashlib
+import json
+import re
+import time
+import uuid
+from pathlib import Path
+
+from . import db
+
+APP_VERSION = "1.0.0"
+POLICY_VERSION_DEFAULT = "2026-12-30"
+GENESIS_HASH = "0" * 64
+
+_TRACE_ID: contextvars.ContextVar[str] = contextvars.ContextVar("rgq_trace_id", default="")
+_TRACE_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_SENSITIVE_KEY = re.compile(r"key|token|secret|password|authorization", re.IGNORECASE)
+
+# 参与哈希计算的字段（不含自增 id 与 entry_hash 本身）
+_HASH_FIELDS = (
+    "action", "actor_name", "actor_user_id", "agent_id", "app_version",
+    "approver_id", "approval_id", "decision", "delegation_chain", "error",
+    "kb_id", "params", "policy_version", "prev_hash", "resource_id",
+    "resource_type", "result", "tool", "trace_id", "ts",
+)
+
+_INSERT_SQL = (
+    "INSERT INTO audit_log("
+    "ts, actor_user_id, actor_name, agent_id, delegation_chain, app_version, "
+    "action, tool, resource_type, resource_id, kb_id, params, policy_version, "
+    "decision, approval_id, approver_id, result, error, trace_id, prev_hash, entry_hash"
+    ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+)
+
+
+def new_trace_id() -> str:
+    return uuid.uuid4().hex
+
+
+def valid_trace_id(value) -> bool:
+    return isinstance(value, str) and bool(_TRACE_RE.fullmatch(value))
+
+
+def set_trace_id(value: str | None):
+    """设置当前上下文的 trace_id；非法值生成新值。返回用于 reset 的 token。"""
+    return _TRACE_ID.set(value if valid_trace_id(value) else new_trace_id())
+
+
+def reset_trace_id(token) -> None:
+    _TRACE_ID.reset(token)
+
+
+def get_trace_id() -> str:
+    return _TRACE_ID.get()
+
+
+def ensure_trace_id() -> str:
+    cur = _TRACE_ID.get()
+    if not valid_trace_id(cur):
+        cur = new_trace_id()
+        _TRACE_ID.set(cur)
+    return cur
+
+
+def redact_params(params, max_len: int = 500, _depth: int = 0):
+    """递归脱敏：敏感键名一律替换为 ***，字符串截断到 max_len 字符。"""
+    if _depth > 6:
+        return "[nested]"
+    if params is None:
+        return {}
+    if isinstance(params, dict):
+        out = {}
+        for k, v in list(params.items())[:100]:
+            key = str(k)
+            out[key] = "***" if _SENSITIVE_KEY.search(key) else redact_params(v, max_len, _depth + 1)
+        return out
+    if isinstance(params, (list, tuple)):
+        return [redact_params(v, max_len, _depth + 1) for v in list(params)[:50]]
+    if isinstance(params, str):
+        return params[:max_len]
+    if isinstance(params, (int, float, bool)) or params is None:
+        return params
+    return str(params)[:max_len]
+
+
+def _policy_version() -> str:
+    v = db.get_setting("security.policy_version")
+    if isinstance(v, str) and v.strip():
+        return v.strip()
+    sec = db.get_setting("settings", {}) or {}
+    nested = sec.get("security") if isinstance(sec, dict) else None
+    if isinstance(nested, dict) and isinstance(nested.get("policy_version"), str):
+        return nested["policy_version"]
+    return POLICY_VERSION_DEFAULT
+
+
+def _resolve_actor(actor) -> tuple[int | None, str, str, str]:
+    """返回 (actor_user_id, actor_name, agent_id, delegation_chain_json)。"""
+    chain = None
+    agent_id = ""
+    if actor is None:
+        return None, "system", agent_id, "[]"
+    if hasattr(actor, "user_id") and hasattr(actor, "username"):
+        uid = getattr(actor, "user_id", None)
+        name = getattr(actor, "username", "") or "unknown"
+        agent_id = getattr(actor, "agent_id", "") or ""
+        chain = getattr(actor, "delegation_chain", None)
+    elif isinstance(actor, dict):
+        uid = actor.get("user_id")
+        name = actor.get("username") or actor.get("actor_name") or "unknown"
+        agent_id = actor.get("agent_id") or ""
+        chain = actor.get("delegation_chain")
+    else:
+        uid = None
+        name = str(actor)
+    if chain is None:
+        chain = [f"user:{name}"] if agent_id else ([f"user:{name}"] if uid is not None else [name])
+    if isinstance(chain, str):
+        try:
+            chain = json.loads(chain)
+        except Exception:
+            chain = [chain]
+    if isinstance(chain, (list, tuple)):
+        chain = [str(x) for x in chain]
+    else:
+        chain = [str(chain)]
+    return uid, str(name)[:120], str(agent_id)[:120], json.dumps(chain, ensure_ascii=False)
+
+
+def _canonical(entry: dict) -> str:
+    return json.dumps(
+        {k: entry.get(k) for k in _HASH_FIELDS},
+        sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+    )
+
+
+def _entry_hash(entry: dict) -> str:
+    return hashlib.sha256((entry["prev_hash"] + _canonical(entry)).encode("utf-8")).hexdigest()
+
+
+def audit_event(
+    action: str,
+    *,
+    actor=None,
+    agent_id: str = "",
+    delegation_chain=None,
+    resource_type: str = "",
+    resource_id="",
+    kb_id: int | None = None,
+    params=None,
+    decision: str = "allow",
+    result: str = "ok",
+    error: str = "",
+    approval_id: int | None = None,
+    approver_id: int | None = None,
+    trace_id: str | None = None,
+    tool: str = "",
+    app_version: str | None = None,
+    policy_version: str | None = None,
+) -> dict:
+    """写入一条审计记录并返回 {id, entry_hash, trace_id}。"""
+    uid, name, actor_agent, chain_json = _resolve_actor(actor)
+    tid = trace_id if valid_trace_id(trace_id) else (get_trace_id() or new_trace_id())
+    params_json = json.dumps(redact_params(params or {}), ensure_ascii=False, sort_keys=True)
+    if len(params_json) > 4000:
+        params_json = params_json[:4000] + '"...[truncated]'
+    entry = {
+        "ts": time.time(),
+        "actor_user_id": uid,
+        "actor_name": name,
+        "agent_id": str(agent_id or actor_agent)[:120],
+        "delegation_chain": (
+            json.dumps(delegation_chain, ensure_ascii=False)
+            if delegation_chain is not None else chain_json
+        ),
+        "app_version": str(app_version or APP_VERSION),
+        "action": str(action)[:120],
+        "tool": str(tool)[:160],
+        "resource_type": str(resource_type)[:80],
+        "resource_id": str(resource_id) if resource_id is not None else "",
+        "kb_id": kb_id,
+        "params": params_json,
+        "policy_version": str(policy_version or _policy_version()),
+        "decision": decision,
+        "approval_id": approval_id,
+        "approver_id": approver_id,
+        "result": str(result)[:40],
+        "error": str(error)[:1000],
+        "trace_id": tid,
+    }
+    with db.write_lock:
+        conn = db.get_conn()
+        row = conn.execute("SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
+        entry["prev_hash"] = row["entry_hash"] if row else GENESIS_HASH
+        entry["entry_hash"] = _entry_hash(entry)
+        cur = conn.execute(_INSERT_SQL, (
+            entry["ts"], entry["actor_user_id"], entry["actor_name"], entry["agent_id"],
+            entry["delegation_chain"], entry["app_version"], entry["action"], entry["tool"],
+            entry["resource_type"], entry["resource_id"], entry["kb_id"], entry["params"],
+            entry["policy_version"], entry["decision"], entry["approval_id"],
+            entry["approver_id"], entry["result"], entry["error"], entry["trace_id"],
+            entry["prev_hash"], entry["entry_hash"],
+        ))
+        conn.commit()
+    return {"id": cur.lastrowid, "entry_hash": entry["entry_hash"], "trace_id": tid}
+
+
+def verify_chain(start_id: int = 1) -> dict:
+    """从 start_id 起校验哈希链连续性，定位首个被篡改的记录。"""
+    with db.write_lock:
+        conn = db.get_conn()
+        prev = conn.execute(
+            "SELECT entry_hash FROM audit_log WHERE id < ? ORDER BY id DESC LIMIT 1",
+            (start_id,),
+        ).fetchone()
+        expected_prev = prev["entry_hash"] if prev else GENESIS_HASH
+        expected_id = start_id
+        checked = 0
+        rows = conn.execute(
+            "SELECT * FROM audit_log WHERE id >= ? ORDER BY id", (start_id,)
+        ).fetchall()
+    for row in rows:
+        rid = row["id"]
+        checked += 1
+        if rid != expected_id:
+            return {"ok": False, "checked": checked - 1, "first_bad_id": rid, "reason": "id 不连续"}
+        if row["prev_hash"] != expected_prev or row["entry_hash"] != _entry_hash(dict(row)):
+            return {"ok": False, "checked": checked, "first_bad_id": rid}
+        expected_prev = row["entry_hash"]
+        expected_id += 1
+    return {
+        "ok": True, "checked": checked, "first_bad_id": None,
+        "last_id": expected_id - 1, "last_hash": expected_prev,
+    }
+
+
+def export_audit_jsonl(path, start_id: int = 1) -> int:
+    """按 id 顺序导出含 entry_hash 链的 JSONL，返回导出行数。"""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with db.write_lock:
+        rows = db.get_conn().execute(
+            "SELECT * FROM audit_log WHERE id >= ? ORDER BY id", (start_id,)
+        ).fetchall()
+    with out.open("w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(dict(row), ensure_ascii=False) + "\n")
+    return len(rows)

@@ -111,3 +111,30 @@ def test_vector_search_multiple_chunks(kb_id, monkeypatch):
 def _run(coro):
     import asyncio
     return asyncio.run(coro)
+
+
+def test_vector_cache_partitioned_by_scope_signature_and_acl_epoch(kb_id):
+    from app import authz
+
+    kb2 = db.create_kb("第二知识库（scope 隔离）")
+    tag = "scope::v1"
+    d1 = db.insert_document("a.md", ".md", 1, "", kb_id=kb_id)
+    d2 = db.insert_document("b.md", ".md", 1, "", kb_id=kb2)
+    db.insert_chunks(d1, tag, [(0, "甲库内容", np.full(8, 1.0, dtype=np.float32))])
+    db.insert_chunks(d2, tag, [(0, "乙库内容", np.full(8, 1.0, dtype=np.float32))])
+
+    ep = authz.current_acl_epoch()
+    s1 = authz.AccessScope(frozenset({kb_id}), 3, False, ep)
+    s2 = authz.AccessScope(frozenset({kb2}), 3, False, ep)
+    assert db.all_vectors(tag, scope=s1)[1] == ["甲库内容"]
+    assert db.all_vectors(tag, scope=s2)[1] == ["乙库内容"]
+    cached_first = db.all_vectors(tag, scope=s1)[3]
+    assert db.all_vectors(tag, scope=s1)[3] is cached_first
+    assert s1.signature != s2.signature
+
+    # ACL 代次递增后缓存键改变，重建结果仍按 scope 隔离
+    assert authz.invalidate_acl() == ep + 1
+    s1_new = authz.AccessScope(frozenset({kb_id}), 3, False, ep + 1)
+    assert s1_new.signature != s1.signature
+    assert db.all_vectors(tag, scope=s1_new)[1] == ["甲库内容"]
+    assert db.all_vectors(tag, scope=s2)[1] == ["乙库内容"]

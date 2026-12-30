@@ -44,6 +44,13 @@
     <div class="chat-list" id="chat-list">
       <div class="label">历史会话</div>
     </div>
+    <div class="auth-chip" id="auth-chip" hidden>
+      <div class="ac-info">
+        <span id="auth-user">未登录</span>
+        <span class="ac-role" id="auth-role"></span>
+      </div>
+      <button class="small" id="btn-logout" title="退出登录">退出</button>
+    </div>
   </aside>
 
   <main class="main">
@@ -448,6 +455,30 @@
       <li>关系类型用动词短语（「任职于」），不要用名词（「任职关系」）；</li>
       <li>拿不准就先留空——内置通用类型已经够用，看过默认效果再决定要不要定制。</li>
     </ul>
+  </div>
+</div>
+
+<div class="auth-overlay" id="auth-overlay" hidden>
+  <div class="auth-card">
+    <div class="auth-title">知识库问答 · 团队模式</div>
+    <div class="auth-sub" id="auth-sub">请使用账号登录以访问知识库</div>
+    <form id="auth-setup-form" hidden>
+      <label for="setup-token">一次性初始化令牌</label>
+      <input id="setup-token" type="password" autocomplete="off" placeholder="启动日志中的 rgq_setup_…">
+      <label for="setup-username">管理员用户名</label>
+      <input id="setup-username" type="text" autocomplete="username" placeholder="2–40 位字母/数字/._-">
+      <label for="setup-password">管理员密码（至少 8 位）</label>
+      <input id="setup-password" type="password" autocomplete="new-password">
+      <button class="primary" type="submit">创建管理员并登录</button>
+    </form>
+    <form id="auth-login-form" hidden>
+      <label for="login-username">用户名</label>
+      <input id="login-username" type="text" autocomplete="username">
+      <label for="login-password">密码</label>
+      <input id="login-password" type="password" autocomplete="current-password">
+      <button class="primary" type="submit">登录</button>
+    </form>
+    <div class="auth-err" id="auth-err" hidden></div>
   </div>
 </div>
 

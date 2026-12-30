@@ -1,0 +1,2 @@
+{"id":"syn-001","kb_id":1,"question":"分布式共识算法的核心目标是什么","reference_answer":"让多个节点在故障条件下就状态达成一致","gold_chunk_ids":[],"gold_doc_ids":[],"expect_answerable":true,"must_cite":true,"tags":["single-hop"],"notes":"SYNTHETIC 占位自检集：上线前必须替换为熟悉语料的人工标注 golden"}
+{"id":"syn-002","kb_id":1,"question":"Raft 通过什么机制选举Leader","reference_answer":"随机超时与多数派投票","gold_chunk_ids":[],"gold_doc_ids":[],"expect_answerable":true,"must_cite":true,"tags":["single-hop"],"notes":"SYNTHETIC 占位自检集"}

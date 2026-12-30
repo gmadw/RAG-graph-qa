@@ -3,15 +3,16 @@ import asyncio
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, File, BackgroundTasks, HTTPException
+from fastapi import FastAPI, UploadFile, File, BackgroundTasks, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from . import db, config, documents, folder_source, graph, notes, rag
+from . import db, config, config_snapshots, documents, folder_source, graph, notes, rag, auth, authz, audit
 from .providers import test_section, list_models, ProviderError
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -25,6 +26,7 @@ if os.environ.get("RAG_FRONTEND"):
 _BACKGROUND_TASKS: set = set()
 
 app = FastAPI(title="RAG Graph QA", version="1.0.0")
+audit.APP_VERSION = app.version
 app.add_middleware(
     CORSMiddleware,
 
@@ -33,10 +35,21 @@ app.add_middleware(
 
     allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
     allow_origins=[o.strip() for o in os.environ.get("RAG_CORS_ORIGINS", "").split(",") if o.strip()],
-    allow_credentials=False,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(authz.AccessDenied)
+async def access_denied_handler(request: Request, exc: authz.AccessDenied):
+    audit.audit_event(
+        "acl.denied", actor=getattr(request.state, "principal", None),
+        decision="deny", result="error", error=exc.message,
+        tool=request.url.path, params={"method": request.method},
+    )
+    return JSONResponse({"error": exc.message}, status_code=exc.status)
+
 
 @app.middleware("http")
 async def frontend_no_cache(request, call_next):
@@ -51,6 +64,43 @@ async def frontend_no_cache(request, call_next):
     return response
 
 
+@app.middleware("http")
+async def auth_guard(request, call_next):
+    """team 模式无有效凭证的 /api/* 一律 401；single 模式注入本机管理员。"""
+    principal = auth.principal_from_request(request)
+    request.state.principal = principal
+    path = request.url.path
+    if auth.auth_mode() == "team" and path.startswith("/api/") and request.method != "OPTIONS":
+        public = (
+            "/api/health", "/api/auth/login", "/api/auth/setup", "/api/auth/logout",
+        )
+        if path not in public and principal is None:
+            audit.audit_event(
+                "acl.denied", decision="deny", result="error",
+                error="未认证或凭证无效", tool=path, params={"method": request.method},
+            )
+            return JSONResponse({"error": "未登录或凭证无效"}, status_code=401)
+    scope_token = authz.set_scope(authz.scope_for(principal))
+    principal_token = authz.set_principal(principal)
+    try:
+        return await call_next(request)
+    finally:
+        authz.reset_principal(principal_token)
+        authz.reset_scope(scope_token)
+
+
+@app.middleware("http")
+async def trace_context(request, call_next):
+    """X-Trace-Id 透传/生成、写入 contextvars 并回写响应头；必须位于最外层。"""
+    token = audit.set_trace_id(request.headers.get("X-Trace-Id"))
+    tid = audit.get_trace_id()
+    try:
+        response = await call_next(request)
+    finally:
+        audit.reset_trace_id(token)
+    response.headers["X-Trace-Id"] = tid
+    return response
+
 
 ALLOWED_SUFFIXES = folder_source.SUPPORTED_SUFFIXES
 
@@ -58,6 +108,13 @@ ALLOWED_SUFFIXES = folder_source.SUPPORTED_SUFFIXES
 @app.on_event("startup")
 def startup():
     db.init_db()
+    setup_token = auth.ensure_setup_token()
+    if setup_token:
+        print("\n" + "=" * 62)
+        print("  [team 模式] 尚未创建管理员，一次性初始化令牌（30 分钟有效）：")
+        print(f"  {setup_token}")
+        print("  请调用 POST /api/auth/setup 提交 setup_token + username + password")
+        print("=" * 62 + "\n", flush=True)
 
 
 
@@ -65,6 +122,339 @@ def startup():
 @app.get("/")
 def index():
     return FileResponse(FRONTEND / "index.html")
+
+
+def _set_session_cookie(response, request: Request, raw: str):
+    response.set_cookie(
+        auth.SESSION_COOKIE, raw, httponly=True, samesite="lax", path="/",
+        secure=_is_https(request), max_age=auth.SESSION_TTL,
+    )
+
+
+def _principal(request: Request | None):
+    if request is None:
+        return authz.Principal.single()
+    p = getattr(request.state, "principal", None)
+    return p if p is not None else authz.Principal.single()
+
+
+def _scope(request: Request) -> authz.AccessScope:
+    return authz.scope_for(_principal(request))
+
+
+def _kb_scope(request: Request, kb_id: int | None) -> authz.AccessScope:
+    """显式 kb_id 不在可读集合时 404（不暴露库是否存在）；未指定时取整个 scope。"""
+    s = _scope(request)
+    if kb_id is None:
+        return s
+    if not authz.can_read_kb(s, kb_id):
+        raise HTTPException(404, "知识库不存在或无权访问")
+    return authz.narrow_scope(s, kb_id)
+
+
+def _require_kb_admin(request: Request, kb_id: int):
+    p = _principal(request)
+    authz.require_admin(p)
+    return p
+
+
+def _write_kb(request: Request, kb_id: int):
+    if kb_id is None:
+        raise HTTPException(400, "知识库不存在")
+    authz.require_kb_write(_principal(request), kb_id)
+
+
+def _doc_for_write(request: Request, doc_id: int):
+    doc = db.get_document(doc_id, scope=_scope(request))
+    if not doc:
+        raise HTTPException(404, "文档不存在或无权访问")
+    _write_kb(request, doc.get("kb_id"))
+    return doc
+
+
+def _chat_accessible(request: Request, chat_id: int):
+    p = _principal(request)
+    chat = db.get_chat(chat_id)
+    if not chat:
+        raise HTTPException(404, "会话不存在")
+    s = authz.scope_for(p)
+    if chat.get("kb_id") is not None and not authz.can_read_kb(s, chat["kb_id"]):
+        raise HTTPException(404, "会话不存在或无权访问")
+    if p.auth_mode == "team" and not p.is_admin and chat.get("user_id") != p.user_id:
+        raise HTTPException(404, "会话不存在或无权访问")
+    return chat
+
+
+def _is_https(request: Request) -> bool:
+    return request.url.scheme == "https" or \
+        (request.headers.get("x-forwarded-proto") or "").lower() == "https"
+
+
+class SetupIn(BaseModel):
+    setup_token: str
+    username: str
+    password: str
+
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+class UserIn(BaseModel):
+    username: str
+    password: str
+    role: str = "viewer"
+    clearance: int = 0
+    display_name: str = ""
+
+
+class UserPatchIn(BaseModel):
+    role: str | None = None
+    clearance: int | None = None
+    disabled: bool | None = None
+    display_name: str | None = None
+
+
+class PasswordResetIn(BaseModel):
+    password: str
+
+
+class TokenIn(BaseModel):
+    label: str = ""
+    scopes: dict
+    expires_at: float | None = None
+    user_id: int | None = None
+
+
+class AclIn(BaseModel):
+    entries: list[dict]
+
+
+@app.post("/api/auth/setup")
+def auth_setup(body: SetupIn, request: Request):
+    try:
+        admin = auth.setup_first_admin(body.setup_token, body.username, body.password)
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    raw, expires = auth.create_session(admin["id"])
+    resp = JSONResponse({"ok": True, "user": {
+        "id": admin["id"], "username": admin["username"], "role": admin["role"],
+        "clearance": admin["clearance"],
+    }})
+    _set_session_cookie(resp, request, raw)
+    return resp
+
+
+@app.post("/api/auth/login")
+def auth_login(body: LoginIn, request: Request):
+    user = auth.authenticate(body.username, body.password)
+    if not user:
+        raise HTTPException(401, "用户名或密码错误")
+    raw, expires = auth.create_session(user["id"])
+    resp = JSONResponse({"ok": True, "user": {
+        "id": user["id"], "username": user["username"], "role": user["role"],
+        "clearance": user["clearance"],
+    }})
+    _set_session_cookie(resp, request, raw)
+    return resp
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request):
+    raw = request.cookies.get(auth.SESSION_COOKIE)
+    auth.revoke_session(raw)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(auth.SESSION_COOKIE, path="/")
+    return resp
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request):
+    p = _principal(request)
+    scope = authz.scope_for(p)
+    return {
+        "auth_mode": auth.auth_mode(),
+        "principal": {
+            "user_id": p.user_id, "username": p.username, "role": p.role,
+            "clearance": p.clearance, "agent_id": p.agent_id,
+        },
+        "scope": {
+            "kb_ids": sorted(scope.kb_ids), "clearance": scope.clearance,
+            "is_admin": scope.is_admin, "signature": scope.signature,
+        },
+        "setup_required": auth.auth_mode() == "team" and auth.user_count() == 0,
+    }
+
+
+@app.get("/api/health")
+def health():
+    chain = audit.verify_chain()
+    last = db.get_conn().execute("SELECT MAX(ts) FROM audit_log").fetchone()[0]
+    wal = str(db.get_conn().execute("PRAGMA journal_mode").fetchone()[0]).lower()
+    rerank_fails = db.get_conn().execute(
+        "SELECT COUNT(*) c FROM audit_log WHERE action='rerank.failed' AND ts>?",
+        (time.time() - 300,),
+    ).fetchone()["c"]
+    return {
+        "version": app.version,
+        "auth_mode": auth.auth_mode(),
+        "db": {"ok": True, "wal": wal, "user_version": db.SCHEMA_VERSION},
+        "audit": {
+            "chain_ok": chain["ok"], "checked": chain["checked"],
+            "first_bad_id": chain["first_bad_id"], "last_ts": last,
+        },
+        "degraded": {"rerank_failed_5m": rerank_fails},
+        "setup_required": auth.auth_mode() == "team" and auth.user_count() == 0,
+    }
+
+
+@app.get("/api/users")
+def list_users(request: Request):
+    authz.require_admin(_principal(request))
+    return [{"id": u["id"], "username": u["username"], "display_name": u["display_name"],
+             "role": u["role"], "clearance": u["clearance"], "disabled": u["disabled"],
+             "created_at": u["created_at"]}
+            for u in db.get_conn().execute("SELECT * FROM users ORDER BY id").fetchall()]
+
+
+@app.post("/api/users")
+def create_user_api(body: UserIn, request: Request):
+    p = _principal(request)
+    authz.require_admin(p)
+    try:
+        user = auth.create_user(body.username, body.password, role=body.role,
+                                clearance=body.clearance, display_name=body.display_name,
+                                actor=p)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "id": user["id"], "username": user["username"]}
+
+
+@app.patch("/api/users/{user_id}")
+def patch_user_api(user_id: int, body: UserPatchIn, request: Request):
+    p = _principal(request)
+    authz.require_admin(p)
+    try:
+        user = auth.update_user(
+            user_id, role=body.role, clearance=body.clearance,
+            disabled=body.disabled, display_name=body.display_name, actor=p,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not user:
+        raise HTTPException(404, "用户不存在")
+    return {"ok": True}
+
+
+@app.post("/api/users/{user_id}/reset-password")
+def reset_password_api(user_id: int, body: PasswordResetIn, request: Request):
+    p = _principal(request)
+    authz.require_admin(p)
+    try:
+        ok = auth.reset_password(user_id, body.password, actor=p)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not ok:
+        raise HTTPException(404, "用户不存在")
+    return {"ok": True}
+
+
+@app.get("/api/tokens")
+def list_tokens_api(request: Request):
+    p = _principal(request)
+    if p.auth_mode == "team" and not p.is_admin and p.user_id is None:
+        raise HTTPException(403, "需要管理员权限")
+    rows = auth.list_api_tokens(None if p.is_admin else p.user_id)
+    return [{k: r[k] for k in ("id", "user_id", "label", "scopes", "expires_at",
+                               "revoked_at", "last_used_at", "created_at")}
+            for r in rows]
+
+
+@app.post("/api/tokens")
+def create_token_api(body: TokenIn, request: Request):
+    p = _principal(request)
+    uid = body.user_id if (body.user_id and p.is_admin) else p.user_id
+    if uid is None:
+        raise HTTPException(400, "single 模式需通过 auth_admin.py 发行令牌")
+    if body.user_id and not p.is_admin and body.user_id != p.user_id:
+        raise HTTPException(403, "不能为其他用户签发令牌")
+    try:
+        raw, row = auth.issue_api_token(uid, label=body.label, scopes=body.scopes,
+                                        expires_at=body.expires_at, actor=p)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "id": row["id"], "token": raw, "scopes": json.loads(row["scopes"])}
+
+
+@app.delete("/api/tokens/{token_id}")
+def revoke_token_api(token_id: int, request: Request):
+    p = _principal(request)
+    row = auth.get_api_token(token_id)
+    if not row:
+        raise HTTPException(404, "令牌不存在")
+    if not p.is_admin and row["user_id"] != p.user_id:
+        raise HTTPException(403, "无权撤销该令牌")
+    auth.revoke_api_token(token_id, actor=p)
+    return {"ok": True}
+
+
+@app.get("/api/kbs/{kb_id}/acl")
+def get_kb_acl(kb_id: int, request: Request):
+    p = _principal(request)
+    authz.require_kb_read(authz.scope_for(p), kb_id)
+    if not db.kb_exists(kb_id):
+        raise HTTPException(404, "知识库不存在")
+    rows = db.get_conn().execute(
+        "SELECT principal_type,principal_id,permission,granted_by,created_at "
+        "FROM kb_acl WHERE kb_id=? ORDER BY principal_type,principal_id,permission",
+        (kb_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.put("/api/kbs/{kb_id}/acl")
+def put_kb_acl(kb_id: int, body: AclIn, request: Request):
+    p = _principal(request)
+    if not p.is_admin:
+        perms = db.get_conn().execute(
+            "SELECT permission FROM kb_acl WHERE kb_id=? "
+            "AND ((principal_type='user' AND principal_id=?) OR (principal_type='role' AND principal_id=?))",
+            (kb_id, str(p.user_id or ""), p.role),
+        ).fetchall()
+        if not any(r["permission"] == "admin" for r in perms):
+            raise HTTPException(403, "需要知识库管理员或系统管理员权限")
+    if not db.kb_exists(kb_id):
+        raise HTTPException(404, "知识库不存在")
+    valid = {("user", "read"), ("user", "write"), ("user", "admin"),
+             ("role", "read"), ("role", "write"), ("role", "admin")}
+    entries = []
+    for e in body.entries:
+        ptype, pid, perm = e.get("principal_type"), str(e.get("principal_id") or ""), e.get("permission")
+        if (ptype, perm) not in valid or not pid:
+            raise HTTPException(400, "ACL 条目格式非法")
+        if ptype == "user":
+            if not pid.isdigit() or not auth.get_user(int(pid)):
+                raise HTTPException(400, f"用户 {pid} 不存在")
+        entries.append((kb_id, ptype, pid, perm, p.user_id, time.time()))
+    with db.write_lock:
+        conn = db.get_conn()
+        before = [dict(r) for r in conn.execute("SELECT * FROM kb_acl WHERE kb_id=?", (kb_id,)).fetchall()]
+        conn.execute("DELETE FROM kb_acl WHERE kb_id=?", (kb_id,))
+        conn.executemany(
+            "INSERT OR IGNORE INTO kb_acl(kb_id,principal_type,principal_id,permission,granted_by,created_at) "
+            "VALUES(?,?,?,?,?,?)", entries,
+        )
+        conn.commit()
+    authz.invalidate_acl()
+    audit.audit_event("kb.acl.update", actor=p, resource_type="knowledge_base",
+                      resource_id=kb_id, kb_id=kb_id,
+                      params={"before": before, "after": [
+                          {"principal_type": e[1], "principal_id": e[2], "permission": e[3]}
+                          for e in entries]})
+    return {"ok": True, "entries": len(entries)}
 
 
 
@@ -75,7 +465,9 @@ def presets():
 
 
 @app.get("/api/settings")
-def get_settings():
+def get_settings(request: Request):
+    if _principal(request).auth_mode == "team":
+        authz.require_admin(_principal(request))
     return config.mask_settings(config.get_settings())
 
 
@@ -87,24 +479,82 @@ class SettingsIn(BaseModel):
     graph: dict | None = None
     retrieval: dict | None = None
     ontology: dict | None = None
+    auth: dict | None = None
+    security: dict | None = None
 
 
 @app.put("/api/settings")
-def put_settings(cfg: SettingsIn):
-    saved = config.save_settings(cfg.model_dump(exclude_none=True))
-    return {"ok": True, "settings": config.mask_settings(saved)}
+def put_settings(cfg: SettingsIn, request: Request):
+    p = _principal(request)
+    if p.auth_mode == "team":
+        authz.require_admin(p)
+    data = cfg.model_dump(exclude_none=True)
+    auth_cfg = data.pop("auth", None)
+    sec_cfg = data.pop("security", None)
+    if auth_cfg is not None:
+        if "mode" not in auth_cfg:
+            raise HTTPException(400, "auth 设置仅支持 mode")
+        try:
+            auth.set_auth_mode(auth_cfg["mode"], actor=p)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        if auth.auth_mode() == "single" and not is_loopback_host(str(request.client.host if request.client else "")):
+            raise HTTPException(400, "非本机访问不能切换为 single 模式")
+    if sec_cfg is not None:
+        if "policy_version" in sec_cfg:
+            db.set_setting("security.policy_version", str(sec_cfg["policy_version"])[:40])
+            audit.audit_event("security.policy_version.update", actor=p,
+                              params={"policy_version": str(sec_cfg["policy_version"])[:40]})
+        else:
+            raise HTTPException(400, "security 设置仅支持 policy_version")
+    before = config.get_settings()
+    gating = bool(data) and config_snapshots.gating_active() and config_snapshots.golden_dataset_path().is_file()
+    if gating:
+        candidate = {**before, **{k: {**before.get(k, {}), **v}
+                                 for k, v in data.items() if isinstance(v, dict)}}
+        snap = config_snapshots.snapshot_if_high_risk(before, candidate, p.user_id)
+        if snap is not None:
+            audit.audit_event("config.candidate_created", actor=p,
+                              resource_type="config_snapshot", resource_id=snap["id"],
+                              params={"diffs": snap["sections"]})
+            return {
+                "ok": True, "eval_required": True, "snapshot_id": snap["id"],
+                "settings": config.mask_settings(before), "auth_mode": auth.auth_mode(),
+            }
+    saved = config.save_settings(data) if data else config.get_settings()
+    if data:
+        after = config.get_settings()
+        snap = config_snapshots.snapshot_if_high_risk(before, after, p.user_id)
+        if snap is not None:
+            # 无人工确认基线：应用但标记 unverified
+            with db.write_lock:
+                db.get_conn().execute(
+                    "UPDATE config_snapshots SET status='unverified' WHERE id=?", (snap["id"],)
+                )
+                db.get_conn().commit()
+            audit.audit_event("config.unverified", actor=p, resource_type="config_snapshot",
+                              resource_id=snap["id"], params={"sections": sorted(after.keys())})
+        if config.embed_tag(before) != config.embed_tag(after):
+            config_snapshots.begin_embedding_transition(config.embed_tag(after), actor=p)
+        audit.audit_event("settings.update", actor=p,
+                          params={"sections": sorted(data.keys())})
+    return {"ok": True, "settings": config.mask_settings(saved), "auth_mode": auth.auth_mode()}
 
 
 @app.post("/api/settings/test/{section}")
-async def test_conn(section: str):
+async def test_conn(section: str, request: Request):
+    if _principal(request).auth_mode == "team":
+        authz.require_admin(_principal(request))
     if section not in ("llm", "embedding", "rerank", "ocr"):
         raise HTTPException(400, "section 必须是 llm/embedding/rerank/ocr")
     return await test_section(section)
 
 
 @app.get("/api/settings/models/{section}")
-async def probe_models(section: str):
+async def probe_models(section: str, request: Request):
 
+    if _principal(request).auth_mode == "team":
+        authz.require_admin(_principal(request))
     if section not in ("llm", "embedding", "rerank", "ocr"):
         raise HTTPException(400, "section 必须是 llm/embedding/rerank/ocr")
     try:
@@ -124,12 +574,14 @@ class KbIn(BaseModel):
 
 
 @app.get("/api/kbs")
-def list_kbs():
-    return db.list_kbs()
+def list_kbs(request: Request):
+    scope = _scope(request)
+    return [kb for kb in db.list_kbs() if kb["id"] in scope.kb_ids]
 
 
 @app.post("/api/kbs")
-async def create_kb(body: KbIn, background: BackgroundTasks):
+async def create_kb(body: KbIn, background: BackgroundTasks, request: Request):
+    authz.require_admin(_principal(request))
     name = (body.name or "").strip()
     if not name:
         raise HTTPException(400, "知识库名称不能为空")
@@ -154,7 +606,8 @@ async def create_kb(body: KbIn, background: BackgroundTasks):
 
 
 @app.put("/api/kbs/{kb_id}")
-def update_kb(kb_id: int, body: KbIn):
+def update_kb(kb_id: int, body: KbIn, request: Request):
+    authz.require_admin(_principal(request))
     if not db.kb_exists(kb_id):
         raise HTTPException(404, "知识库不存在")
     name = (body.name or "").strip()
@@ -167,18 +620,25 @@ def update_kb(kb_id: int, body: KbIn):
 
 
 @app.delete("/api/kbs/{kb_id}")
-def delete_kb(kb_id: int):
+def delete_kb(kb_id: int, request: Request):
+    p = _principal(request)
+    authz.require_admin(p)
     if not db.kb_exists(kb_id):
         raise HTTPException(404, "知识库不存在")
     if db.count_kbs() <= 1:
         raise HTTPException(400, "至少需要保留一个知识库")
+    before = {"kb": db.get_kb(kb_id), "documents": len(db.list_documents(kb_id))}
     removed = db.delete_kb(kb_id)
+    authz.invalidate_acl()
+    audit.audit_event("kb.delete", actor=p, resource_type="knowledge_base",
+                      resource_id=kb_id, kb_id=kb_id, params=before)
     return {"ok": True, "removed_docs": removed}
 
 
 @app.post("/api/kbs/{kb_id}/source/scan")
-async def scan_kb_source(kb_id: int, background: BackgroundTasks):
+async def scan_kb_source(kb_id: int, background: BackgroundTasks, request: Request):
 
+    _write_kb(request, kb_id)
     if not db.kb_exists(kb_id):
         raise HTTPException(404, "知识库不存在")
     try:
@@ -192,30 +652,49 @@ async def scan_kb_source(kb_id: int, background: BackgroundTasks):
 
 
 @app.get("/api/fs/dirs")
-def browse_dirs(path: str = ""):
-
+def browse_dirs(path: str = "", request: Request = None):
+    p = _principal(request) if request is not None else authz.Principal.single()
+    team = p.auth_mode == "team"
+    allowed_roots = []
+    if team:
+        raw_roots = [r.strip() for r in os.environ.get("RAG_FS_ROOTS", "").split(";") if r.strip()]
+        if not raw_roots:
+            raise HTTPException(
+                403, "team 模式未配置 RAG_FS_ROOTS（分号分隔的绝对路径），默认禁止浏览服务器目录"
+            )
+        for r in raw_roots:
+            try:
+                rp = Path(r).expanduser().resolve()
+                if rp.is_dir():
+                    allowed_roots.append(rp)
+            except OSError:
+                continue
+        if not allowed_roots:
+            raise HTTPException(403, "RAG_FS_ROOTS 中的目录均不存在")
     raw = (path or "").strip().strip('"').strip("'")
     if raw:
         try:
             cur = Path(raw).expanduser().resolve()
         except OSError:
             raise HTTPException(400, "路径无法解析")
+        if team and not any(cur == root or root in cur.parents for root in allowed_roots):
+            raise HTTPException(403, "目录超出 RAG_FS_ROOTS 允许范围")
         if not cur.is_dir():
             raise HTTPException(400, f"目录不存在：{cur}")
     else:
-        home = Path.home()
-        cur = home if home.is_dir() else Path("/")
-    roots = []
-    if os.name == "nt":
-        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
-            drive = Path(f"{letter}:\\")
-            try:
-                if drive.exists():
-                    roots.append(str(drive))
-            except OSError:
-                continue
-    else:
-        roots = ["/"]
+        cur = allowed_roots[0] if team else (Path.home() if Path.home().is_dir() else Path("/"))
+    roots = [str(r) for r in allowed_roots] if team else []
+    if not team:
+        if os.name == "nt":
+            for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+                drive = Path(f"{letter}:\\")
+                try:
+                    if drive.exists():
+                        roots.append(str(drive))
+                except OSError:
+                    continue
+        else:
+            roots = ["/"]
     dirs = []
     try:
         entries = sorted(cur.iterdir(), key=lambda p: p.name.lower())
@@ -231,7 +710,9 @@ def browse_dirs(path: str = ""):
             continue
     return {
         "path": str(cur),
-        "parent": str(cur.parent) if cur.parent != cur else "",
+        "parent": str(cur.parent) if cur.parent != cur and (
+            not team or any(cur.parent == r or r in cur.parent.parents for r in allowed_roots)
+        ) else "",
         "dirs": dirs,
         "roots": roots,
     }
@@ -247,14 +728,17 @@ MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 
 @app.post("/api/documents/upload")
 async def upload(files: list[UploadFile] = File(...), kb_id: int | None = None,
-                 background: BackgroundTasks = None):
+                 background: BackgroundTasks = None, request: Request = None):
+    p = _principal(request) if request is not None else authz.Principal.single()
     if len(files) > MAX_UPLOAD_FILES:
         raise HTTPException(413, f"单次最多上传 {MAX_UPLOAD_FILES} 个文件，请分批导入")
     if kb_id is None:
-        kbs = db.list_kbs()
-        kb_id = kbs[0]["id"] if kbs else None
-    elif not db.kb_exists(kb_id):
+        visible = sorted(_scope(request).kb_ids) if request is not None else [k["id"] for k in db.list_kbs()]
+        kb_id = visible[0] if visible else None
+    _write_kb(request, kb_id)
+    if not db.kb_exists(kb_id):
         raise HTTPException(400, "指定的知识库不存在")
+    kb_default_sens = int((db.get_kb(kb_id) or {}).get("default_sensitivity") or 0)
 
 
     rejected = []
@@ -277,6 +761,8 @@ async def upload(files: list[UploadFile] = File(...), kb_id: int | None = None,
     for f, safe_name in prepared:
         suffix = Path(safe_name).suffix.lower()
         doc_id = db.insert_document(safe_name, suffix, 0, "", kb_id=kb_id)
+        if kb_default_sens:
+            db.update_document(doc_id, sensitivity=kb_default_sens)
         dest = db.document_path_for(kb_id, doc_id, safe_name)
         size = 0
         hasher = hashlib.sha256()
@@ -405,25 +891,51 @@ async def _post_graph_tasks(doc_id: int, *, kb_finalize: bool = True):
 _pipeline_lock = asyncio.Lock()
 
 
+class DocSensitivityIn(BaseModel):
+    sensitivity: int
+
+
 @app.get("/api/documents")
-def list_docs(kb_id: int | None = None):
-    return db.list_documents(kb_id)
+def list_docs(kb_id: int | None = None, request: Request = None):
+    return db.list_documents(kb_id, scope=_kb_scope(request, kb_id))
+
+
+@app.patch("/api/documents/{doc_id}")
+def patch_doc_sensitivity(doc_id: int, body: DocSensitivityIn, request: Request):
+    p = _principal(request)
+    doc = db.get_document(doc_id, scope=_scope(request))
+    if not doc:
+        raise HTTPException(404, "文档不存在或无权访问")
+    if p.auth_mode == "team":
+        perms = db.get_conn().execute(
+            "SELECT permission FROM kb_acl WHERE kb_id=? AND "
+            "((principal_type='user' AND principal_id=?) OR (principal_type='role' AND principal_id=?))",
+            (doc.get("kb_id"), str(p.user_id or ""), p.role),
+        ).fetchall()
+        if not p.is_admin and not any(r["permission"] == "admin" for r in perms):
+            raise HTTPException(403, "需要知识库管理员权限才能修改密级")
+    if body.sensitivity < 0 or body.sensitivity > 3:
+        raise HTTPException(400, "文档密级须为 0–3")
+    old = int(doc.get("sensitivity") or 0)
+    db.update_document(doc_id, sensitivity=body.sensitivity)
+    authz.invalidate_acl()
+    audit.audit_event("document.sensitivity.update", actor=p, resource_type="document",
+                      resource_id=doc_id, kb_id=doc.get("kb_id"),
+                      params={"before": old, "after": body.sensitivity})
+    return {"ok": True, "sensitivity": body.sensitivity}
 
 
 @app.delete("/api/documents/{doc_id}")
-def del_doc(doc_id: int):
-    if not db.get_document(doc_id):
-        raise HTTPException(404, "文档不存在")
+def del_doc(doc_id: int, request: Request):
+    _doc_for_write(request, doc_id)
     db.delete_document(doc_id)
     return {"ok": True}
 
 
 @app.post("/api/documents/{doc_id}/reprocess")
-async def reprocess_doc(doc_id: int, background: BackgroundTasks):
+async def reprocess_doc(doc_id: int, background: BackgroundTasks, request: Request):
 
-    doc = db.get_document(doc_id)
-    if not doc:
-        raise HTTPException(404, "文档不存在")
+    doc = _doc_for_write(request, doc_id)
     path = db.resolve_document_path(doc)
     if not path.exists():
         if (doc.get("source_path") or "").strip():
@@ -435,10 +947,8 @@ async def reprocess_doc(doc_id: int, background: BackgroundTasks):
 
 
 @app.post("/api/documents/{doc_id}/graph")
-async def rebuild_graph(doc_id: int, background: BackgroundTasks):
-    doc = db.get_document(doc_id)
-    if not doc:
-        raise HTTPException(404, "文档不存在")
+async def rebuild_graph(doc_id: int, background: BackgroundTasks, request: Request):
+    doc = _doc_for_write(request, doc_id)
     if doc["status"] != "done":
         raise HTTPException(400, "文档尚未处理完成，无法构建图谱")
     db.update_document(doc_id, status="processing", stage="构建知识图谱", error="")
@@ -460,24 +970,29 @@ async def _run_graph_build(doc_id: int):
 
 
 @app.get("/api/graph")
-def get_graph(limit: int = 300, q: str = "", kb_id: int | None = None):
-    return db.graph_data(limit=limit, query=q.strip() or None, kb_id=kb_id)
+def get_graph(limit: int = 300, q: str = "", kb_id: int | None = None, request: Request = None):
+    return db.graph_data(limit=limit, query=q.strip() or None, scope=_kb_scope(request, kb_id))
 
 
 @app.get("/api/graph/stats")
-def graph_stats_api(kb_id: int | None = None):
-
-    out = db.graph_stats(kb_id)
-    out.update(db.note_link_stats(kb_id))
+def graph_stats_api(kb_id: int | None = None, request: Request = None):
+    s = _kb_scope(request, kb_id)
+    out = db.graph_stats(scope=s)
+    if _principal(request).auth_mode == "team":
+        out.update(db.note_link_stats(scope=s))
+    else:
+        out.update(db.note_link_stats(kb_id))
     return out
 
 
 @app.get("/api/graph/read")
-async def graph_read_api(q: str = "", kb_id: int | None = None, hops: int = 2):
+async def graph_read_api(q: str = "", kb_id: int | None = None, hops: int = 2, request: Request = None):
 
     from . import graph_context
     try:
-        g = await graph_context.read_graph(q.strip(), kb_id=kb_id, hops=max(1, min(hops, 3)))
+        g = await graph_context.read_graph(
+            q.strip(), hops=max(1, min(hops, 3)), scope=_kb_scope(request, kb_id)
+        )
     except ProviderError as e:
         raise HTTPException(502, f"实体链接失败：{e}")
     return {
@@ -486,34 +1001,34 @@ async def graph_read_api(q: str = "", kb_id: int | None = None, hops: int = 2):
         "paths": g["paths"],
         "communities": g["communities"],
         "triples": g["triples"][:30],
-        "stats": g["stats"],
+        "stats": g.get("stats") or {"entities": 0, "relations": 0},
     }
 
 
 
 
 @app.get("/api/notes")
-def list_notes(kb_id: int | None = None):
-
+def list_notes(kb_id: int | None = None, request: Request = None):
+    s = _kb_scope(request, kb_id)
     return {
-        "notes": db.notes_in_kb(kb_id),
-        "stats": db.note_link_stats(kb_id),
-        "unresolved": db.unresolved_links(kb_id, limit=20),
+        "notes": db.notes_in_kb(scope=s),
+        "stats": db.note_link_stats(scope=s),
+        "unresolved": db.unresolved_links(scope=s, limit=20),
     }
 
 
 @app.get("/api/notes/{doc_id}/backlinks")
-def note_backlinks_api(doc_id: int):
-
+def note_backlinks_api(doc_id: int, request: Request):
+    s = _scope(request)
     meta = db.get_note_meta(doc_id)
-    if not meta:
-        raise HTTPException(404, "文档不存在")
+    if not meta or not db.doc_visible(doc_id, s):
+        raise HTTPException(404, "文档不存在或无权访问")
     if not meta.get("title"):
         raise HTTPException(400, "该文档不是 Markdown 笔记，没有双链信息")
     return {
         "meta": meta,
-        "backlinks": db.note_backlinks(doc_id, limit=50),
-        "outlinks": db.note_outlinks(doc_id, limit=100),
+        "backlinks": db.note_backlinks(doc_id, limit=50, scope=s),
+        "outlinks": db.note_outlinks(doc_id, limit=100, scope=s),
     }
 
 
@@ -522,20 +1037,29 @@ class RelinkIn(BaseModel):
 
 
 @app.post("/api/notes/relink")
-def relink_notes(body: RelinkIn):
-
-    backfilled = notes.backfill_notes(body.kb_id)
-    resolved = db.resolve_note_links(body.kb_id)
-    edges = notes.link_notes(body.kb_id)
-    return {"ok": True, "backfilled": backfilled, "resolved": resolved, "edges": edges,
-            "stats": db.note_link_stats(body.kb_id)}
+def relink_notes(body: RelinkIn, request: Request):
+    p = _principal(request)
+    if body.kb_id is not None:
+        _write_kb(request, body.kb_id)
+        targets = [body.kb_id]
+    elif p.auth_mode == "team":
+        targets = [kid for kid in sorted(_scope(request).kb_ids)
+                   if authz.can_write_kb(p, kid)]
+    else:
+        targets = [None]
+    total = {"backfilled": 0, "resolved": 0, "edges": 0}
+    for kid in targets:
+        total["backfilled"] += notes.backfill_notes(kid)
+        total["resolved"] += db.resolve_note_links(kid)
+        total["edges"] += notes.link_notes(kid)
+    return {"ok": True, **total, "stats": db.note_link_stats(body.kb_id)}
 
 
 @app.get("/api/graph/entity/{entity_id}")
-def entity_api(entity_id: int, kb_id: int | None = None):
-    d = db.entity_detail(entity_id, kb_id=kb_id)
+def entity_api(entity_id: int, kb_id: int | None = None, request: Request = None):
+    d = db.entity_detail(entity_id, scope=_kb_scope(request, kb_id))
     if not d:
-        raise HTTPException(404, "实体不存在")
+        raise HTTPException(404, "实体不存在或无权访问")
     return d
 
 
@@ -553,7 +1077,7 @@ class ChatIn(BaseModel):
     reasoning: str | None = None
 
 
-def _prepare_chat_sync(body: ChatIn):
+def _prepare_chat_sync(body: ChatIn, p: authz.Principal, scope: authz.AccessScope):
 
     query = body.query.strip()
     kb_id = body.kb_id
@@ -562,26 +1086,33 @@ def _prepare_chat_sync(body: ChatIn):
         if not chat_row:
             body.chat_id = None
         else:
+            if p.auth_mode == "team" and not p.is_admin and chat_row.get("user_id") != p.user_id:
+                raise HTTPException(404, "会话不存在或无权访问")
+            if chat_row.get("kb_id") is not None and not authz.can_read_kb(scope, chat_row["kb_id"]):
+                raise HTTPException(404, "会话不存在或无权访问")
             kb_id = chat_row.get("kb_id") or kb_id
-    if kb_id is not None and not db.kb_exists(kb_id):
-        kb_id = None
+    if kb_id is not None and not authz.can_read_kb(scope, kb_id):
+        raise HTTPException(404, "知识库不存在或无权访问")
     if kb_id is None:
-        kbs = db.list_kbs()
-        kb_id = kbs[0]["id"] if kbs else None
+        ids = sorted(scope.kb_ids)
+        kb_id = ids[0] if ids else None
     if not body.chat_id:
-        body.chat_id = db.create_chat(query[:24], kb_id=kb_id)
+        body.chat_id = db.create_chat(query[:24], kb_id=kb_id,
+                                      user_id=p.user_id if p.auth_mode == "team" else None)
     history = db.get_messages(body.chat_id)
     db.add_message(body.chat_id, "user", query)
     return kb_id, history
 
 
 @app.post("/api/chat")
-async def chat(body: ChatIn):
+async def chat(body: ChatIn, request: Request = None):
     query = body.query.strip()
     if not query:
         raise HTTPException(400, "问题不能为空")
-    kb_id, history = await asyncio.to_thread(_prepare_chat_sync, body)
-
+    p = _principal(request)
+    scope = _kb_scope(request, body.kb_id)
+    kb_id, history = await asyncio.to_thread(_prepare_chat_sync, body, p, scope)
+    scope = authz.narrow_scope(scope, kb_id)
 
 
     queue: asyncio.Queue = asyncio.Queue()
@@ -591,7 +1122,7 @@ async def chat(body: ChatIn):
         answer_parts, refs, stats, msg_id = [], [], None, None
         try:
             async for ev in rag.answer_stream_events(
-                query, history, mode_override=body.mode, kb_id=kb_id, web=bool(body.web),
+                query, history, mode_override=body.mode, scope=scope, web=bool(body.web),
                 reasoning=(body.reasoning or None),
             ):
                 await queue.put(ev)
@@ -642,8 +1173,14 @@ async def chat(body: ChatIn):
 
 
 @app.get("/api/chats")
-def chats():
-    return db.list_chats()
+def chats(request: Request, all: bool = False):
+    p = _principal(request)
+    include_all = bool(all and p.is_admin)
+    return db.list_chats(
+        user_id=p.user_id if p.auth_mode == "team" else None,
+        scope=_scope(request) if p.auth_mode == "team" else None,
+        include_all=include_all,
+    )
 
 
 class FeedbackIn(BaseModel):
@@ -652,12 +1189,13 @@ class FeedbackIn(BaseModel):
 
 
 @app.post("/api/feedback")
-async def feedback(body: FeedbackIn):
+async def feedback(body: FeedbackIn, request: Request):
 
     def _sync():
         msg = db.get_message(body.message_id)
         if not msg or msg["role"] != "assistant":
             raise HTTPException(400, "消息不存在或不是助手回答")
+        _chat_accessible(request, msg["chat_id"])
         query = db.prev_user_query(msg["chat_id"], body.message_id)
         vote = 1 if body.vote >= 0 else -1
         items = [
@@ -672,12 +1210,14 @@ async def feedback(body: FeedbackIn):
 
 
 @app.get("/api/chats/{chat_id}/messages")
-def chat_messages(chat_id: int):
+def chat_messages(chat_id: int, request: Request):
+    _chat_accessible(request, chat_id)
     return db.get_messages(chat_id)
 
 
 @app.delete("/api/chats/{chat_id}")
-def del_chat(chat_id: int):
+def del_chat(chat_id: int, request: Request):
+    _chat_accessible(request, chat_id)
     db.delete_chat(chat_id)
     return {"ok": True}
 
@@ -692,10 +1232,11 @@ class RetrieveIn(BaseModel):
 
 
 @app.post("/api/retrieve-preview")
-async def retrieve_preview(body: RetrieveIn):
+async def retrieve_preview(body: RetrieveIn, request: Request):
     try:
         chunks, gctx, _aux, web_ctx = await rag.retrieve(
-            body.query, mode_override=body.mode, kb_id=body.kb_id, web=bool(body.web)
+            body.query, mode_override=body.mode, scope=_kb_scope(request, body.kb_id),
+            web=bool(body.web)
         )
     except ProviderError as e:
         return JSONResponse({"error": str(e)}, status_code=502)
@@ -704,7 +1245,7 @@ async def retrieve_preview(body: RetrieveIn):
             {
                 "n": i,
                 "doc": (c.get("title") or c.get("url") or "网页")
-                       if c.get("source") == "web" else _doc_name(c["doc_id"]),
+                       if c.get("source") == "web" else _doc_name(c["doc_id"], scope=_scope(request)),
                 "score": round(float(c.get("score", 0)), 4),
                 "text": c["text"][:600],
                 "url": c.get("url"),
@@ -721,11 +1262,110 @@ async def retrieve_preview(body: RetrieveIn):
     }
 
 
-def _doc_name(doc_id: int) -> str:
+class EvalRunIn(BaseModel):
+    dataset: str | None = None
+    kb_id: int | None = None
+    mode: str | None = None
+    limit: int | None = None
+    no_generate: bool = True
+    snapshot_id: int | None = None
+
+
+class PromptDraftIn(BaseModel):
+    content: str
+
+
+@app.get("/api/evals")
+def list_evals(request: Request, limit: int = 50):
+    authz.require_admin(_principal(request))
+    rows = db.get_conn().execute(
+        "SELECT id,git_sha,index_version,prompt_hash,model_sig,kb_id,dataset,metrics,"
+        "gate_passed,gate_detail,config_snapshot_id,created_at FROM eval_runs "
+        "ORDER BY id DESC LIMIT ?", (max(1, min(limit, 200)),),
+    ).fetchall()
+    return [{**dict(r), "metrics": json.loads(r["metrics"] or "{}"),
+             "gate_detail": json.loads(r["gate_detail"] or "{}")} for r in rows]
+
+
+@app.get("/api/evals/{run_id}")
+def get_eval(run_id: int, request: Request):
+    authz.require_admin(_principal(request))
+    row = db.get_conn().execute("SELECT * FROM eval_runs WHERE id=?", (run_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "评测记录不存在")
+    d = dict(row)
+    d["metrics"] = json.loads(d.get("metrics") or "{}")
+    d["gate_detail"] = json.loads(d.get("gate_detail") or "{}")
+    return d
+
+
+@app.post("/api/evals/run")
+async def run_eval_api(body: EvalRunIn, request: Request):
+    authz.require_admin(_principal(request))
+    from evals import gate, run_eval
+    kwargs = {
+        "kb": body.kb_id, "mode": body.mode, "limit": body.limit,
+        "no_generate": body.no_generate, "snapshot_id": body.snapshot_id,
+    }
+    if body.dataset:
+        dataset = Path(body.dataset).resolve()
+        evals_root = (Path(__file__).resolve().parent.parent / "evals").resolve()
+        if evals_root not in dataset.parents and dataset != evals_root:
+            raise HTTPException(400, "数据集必须位于 backend/evals 目录内")
+        kwargs["dataset"] = dataset
+    try:
+        kwargs.setdefault("dataset", config_snapshots.golden_dataset_path())
+        report = await asyncio.to_thread(run_eval.run_suite, **kwargs)
+    except (ValueError, FileNotFoundError) as e:
+        raise HTTPException(400, str(e))
+    gate_result = None
+    if body.snapshot_id is not None:
+        passed, failures = gate.gate_run(report["run_id"])
+        gate_result = {"passed": passed, "failures": failures}
+    return {
+        "ok": True, "run_id": report["run_id"], "metrics": report["metrics"],
+        "report_path": report["report_path"], "gate": gate_result,
+    }
+
+
+@app.get("/api/config/snapshots")
+def list_snapshots(request: Request, limit: int = 50):
+    authz.require_admin(_principal(request))
+    rows = db.get_conn().execute(
+        "SELECT id,section,before_json,after_json,status,eval_run_id,changed_by,created_at,resolved_at "
+        "FROM config_snapshots ORDER BY id DESC LIMIT ?", (max(1, min(limit, 200)),),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/prompts")
+def list_prompts(request: Request):
+    authz.require_admin(_principal(request))
+    from . import prompts
+    rows = db.get_conn().execute(
+        "SELECT id,name,version,sha256,status,created_at,activated_at "
+        "FROM prompt_versions ORDER BY name,version DESC"
+    ).fetchall()
+    return {"versions": [dict(r) for r in rows], "active_hash": prompts.prompt_hash_all()}
+
+
+@app.post("/api/prompts/{name}/versions")
+def create_prompt_version(name: str, body: PromptDraftIn, request: Request):
+    p = _principal(request)
+    authz.require_admin(p)
+    from . import prompts
+    try:
+        ver = prompts.create_draft(name, body.content, p.user_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "id": ver["id"], "version": ver["version"], "sha256": ver["sha256"]}
+
+
+def _doc_name(doc_id: int, scope=None) -> str:
 
     if not doc_id:
         return "图谱洞察"
-    d = db.get_document(doc_id)
+    d = db.get_document(doc_id, scope=scope)
     return d["filename"] if d else f"文档#{doc_id}"
 
 

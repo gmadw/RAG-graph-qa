@@ -56,3 +56,7 @@ desktop.ini
 coverage/
 htmlcov/
 .tox/
+
+# 评测运行报告与人工标注候选导出（plan §3 WP2）
+backend/evals/reports/
+backend/evals/golden/candidates_*.csv

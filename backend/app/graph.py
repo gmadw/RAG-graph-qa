@@ -245,8 +245,10 @@ async def describe_entities_for_doc(doc_id: int, limit: int = 60) -> int:
     return updated
 
 
-async def link_entities(query: str, kb_id: int = None):
+async def link_entities(query: str, kb_id: int = None, scope=None):
 
+    from . import authz
+    s = authz.narrow_scope(scope, kb_id)
     raw, usage = await llm_json(
         [{"role": "user", "content": LINK_PROMPT + query}],
         max_tokens=200,
@@ -259,13 +261,11 @@ async def link_entities(query: str, kb_id: int = None):
 
         keywords = [query.strip()[:20]]
     matched_ids = {}
-    for kw in keywords:
-        for e in db.search_entities(kw, limit=8):
-            matched_ids[e["id"]] = e
+    if s.kb_ids:
+        for kw in keywords:
+            for e in db.search_entities(kw, limit=8, scope=s):
+                matched_ids[e["id"]] = e
     matched = list(matched_ids.values())
-    if kb_id is not None:
-        in_kb = db.entity_ids_in_kb(kb_id)
-        matched = [e for e in matched if e["id"] in in_kb]
 
     onto = get_settings().get("ontology", {}) or {}
     if onto.get("enabled") and onto.get("filter_search"):
@@ -282,15 +282,21 @@ def _split_types(text: str) -> list:
     return [t.strip() for t in (text or "").replace("，", ",").replace(",", "\n").split("\n") if t.strip()]
 
 
-async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = None):
+async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = None, scope=None):
 
-    ents, link_usage = await link_entities(query, kb_id=kb_id)
+    from . import authz
+    s = authz.narrow_scope(scope, kb_id)
+    if not s.kb_ids:
+        return {"chunks": [], "triples": [], "entities": [], "edges": [], "node_ids": [],
+                "usage": None}
+    ents, link_usage = await link_entities(query, scope=s)
     if not ents:
         return {"chunks": [], "triples": [], "entities": [], "edges": [], "node_ids": [],
                 "usage": link_usage}
 
     conn = db.get_conn()
-    kb_doc_sub = "(SELECT id FROM documents WHERE kb_id=?)"
+    rjoin, rcond, rparams = authz.relation_join_sql(s, "r", "d")
+    cjoin, ccond, cparams = authz.chunk_join_sql(s, "c", "d")
     frontier = {e["id"]: e for e in ents}
     visited = set(frontier.keys())
     chunk_score = {}
@@ -313,19 +319,12 @@ async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = N
 
         ids = tuple(sorted(frontier.keys())[:db.MAX_GRAPH_ENTITIES])
         marks = ",".join("?" * len(ids))
-        if kb_id is None:
-            rows = conn.execute(
-                f"SELECT head_id, tail_id, relation, chunk_id, kind FROM relations "
-                f"WHERE head_id IN ({marks}) OR tail_id IN ({marks}) LIMIT 400",
-                ids + ids,
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"SELECT head_id, tail_id, relation, chunk_id, kind FROM relations "
-                f"WHERE (head_id IN ({marks}) OR tail_id IN ({marks})) "
-                f"AND doc_id IN {kb_doc_sub} LIMIT 400",
-                ids + ids + (kb_id,),
-            ).fetchall()
+        rows = conn.execute(
+            f"SELECT r.head_id, r.tail_id, r.relation, r.chunk_id, r.kind FROM relations r "
+            f"{rjoin} WHERE (r.head_id IN ({marks}) OR r.tail_id IN ({marks})) "
+            f"AND {rcond} LIMIT 400",
+            ids + ids + tuple(rparams),
+        ).fetchall()
 
         new_ids = {
             eid for r in rows for eid in (r["head_id"], r["tail_id"])
@@ -370,16 +369,11 @@ async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = N
         names = [e["name"]] + db.entity_aliases_list(e["id"])
         for nm in names:
             needle = f"%{db.like_escape(nm)}%"
-            if kb_id is None:
-                rows = conn.execute(
-                    "SELECT id FROM chunks WHERE text LIKE ? ESCAPE '\\' LIMIT 20", (needle,)
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"SELECT id FROM chunks WHERE text LIKE ? ESCAPE '\\' "
-                    f"AND doc_id IN {kb_doc_sub} LIMIT 20",
-                    (needle, kb_id),
-                ).fetchall()
+            rows = conn.execute(
+                "SELECT c.id FROM chunks c " + cjoin +
+                " WHERE c.text LIKE ? ESCAPE '\\' AND " + ccond + " LIMIT 20",
+                (needle, *cparams),
+            ).fetchall()
             for r in rows:
                 chunk_score[r["id"]] = chunk_score.get(r["id"], 0.0) + 0.6
 
@@ -390,7 +384,9 @@ async def graph_search(query: str, hops: int = 2, top_k: int = 8, kb_id: int = N
     ranked = sorted(chunk_score.items(), key=lambda x: -x[1])[:top_k]
     marks = ",".join("?" * len(ranked))
     rows = conn.execute(
-        f"SELECT id, doc_id, text FROM chunks WHERE id IN ({marks})", tuple(c for c, _ in ranked)
+        "SELECT c.id, c.doc_id, c.text FROM chunks c " + cjoin +
+        f" WHERE c.id IN ({marks}) AND " + ccond,
+        tuple(c for c, _ in ranked) + tuple(cparams),
     ).fetchall()
     row_map = {r["id"]: r for r in rows}
     chunks = []
@@ -546,52 +542,38 @@ async def complete_subgraph(query: str, triples: list):
 
 
 
-async def graph_insights(query: str, hops: int = 2, top_k: int = 8, kb_id: int = None) -> dict:
+async def graph_insights(query: str, hops: int = 2, top_k: int = 8, kb_id: int = None, scope=None) -> dict:
 
+    from . import authz
+    s = authz.narrow_scope(scope, kb_id)
+    if not s.kb_ids:
+        return {"chunks": [], "triples": [], "entities": [], "usage": None}
     conn = db.get_conn()
-    kb_doc_sub = "(SELECT id FROM documents WHERE kb_id=?)"
-    ents, link_usage = await link_entities(query, kb_id=kb_id)
+    rjoin, rcond, rparams = authz.relation_join_sql(s, "r", "d")
+    ents, link_usage = await link_entities(query, scope=s)
     if ents:
         seed = {e["id"] for e in ents}
         for _ in range(max(1, min(hops, 3))):
             marks = ",".join("?" * len(seed))
-            if kb_id is None:
-                rows = conn.execute(
-                    f"SELECT head_id,tail_id FROM relations WHERE head_id IN ({marks}) OR tail_id IN ({marks})",
-                    tuple(seed) * 2,
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"SELECT head_id,tail_id FROM relations WHERE (head_id IN ({marks}) OR tail_id IN ({marks})) "
-                    f"AND doc_id IN {kb_doc_sub}",
-                    tuple(seed) * 2 + (kb_id,),
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT r.head_id,r.tail_id FROM relations r {rjoin} "
+                f"WHERE (r.head_id IN ({marks}) OR r.tail_id IN ({marks})) AND {rcond}",
+                tuple(seed) * 2 + tuple(rparams),
+            ).fetchall()
             seed |= {r["head_id"] for r in rows} | {r["tail_id"] for r in rows}
         marks = ",".join("?" * len(seed))
-        if kb_id is None:
-            rows = conn.execute(
-                f"SELECT head_id,tail_id,relation,inferred FROM relations "
-                f"WHERE head_id IN ({marks}) AND tail_id IN ({marks}) LIMIT 800",
-                tuple(seed) * 2,
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"SELECT head_id,tail_id,relation,inferred FROM relations "
-                f"WHERE head_id IN ({marks}) AND tail_id IN ({marks}) "
-                f"AND doc_id IN {kb_doc_sub} LIMIT 800",
-                tuple(seed) * 2 + (kb_id,),
-            ).fetchall()
+        rows = conn.execute(
+            f"SELECT r.head_id,r.tail_id,r.relation,r.inferred FROM relations r {rjoin} "
+            f"WHERE r.head_id IN ({marks}) AND r.tail_id IN ({marks}) AND {rcond} LIMIT 800",
+            tuple(seed) * 2 + tuple(rparams),
+        ).fetchall()
     else:
         seed = set()
-        if kb_id is None:
-            rows = conn.execute(
-                "SELECT head_id,tail_id,relation,inferred FROM relations LIMIT 800"
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"SELECT head_id,tail_id,relation,inferred FROM relations "
-                f"WHERE doc_id IN {kb_doc_sub} LIMIT 800", (kb_id,)
-            ).fetchall()
+        rows = conn.execute(
+            "SELECT r.head_id,r.tail_id,r.relation,r.inferred FROM relations r " + rjoin +
+            " WHERE " + rcond + " LIMIT 800",
+            tuple(rparams),
+        ).fetchall()
     if not rows:
         return {"chunks": [], "triples": [], "entities": [], "usage": link_usage}
 
