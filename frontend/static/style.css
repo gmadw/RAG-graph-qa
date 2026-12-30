@@ -995,3 +995,13 @@ textarea {
   border: 1px solid var(--border); background: var(--panel); color: var(--text);
 }
 .sens-select.l2, .sens-select.l3 { color: var(--yellow); border-color: rgba(245,158,11,.4); }
+.help-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; margin-left: 8px; vertical-align: middle;
+  border-radius: 50%; border: 1px solid var(--border-strong);
+  background: var(--accent-dim); color: var(--accent-text);
+  font-size: 13px; font-weight: 700; line-height: 1; text-decoration: none;
+  transition: background .15s var(--ease), border-color .15s var(--ease);
+}
+.help-btn:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
+.help-btn:focus-visible { outline: none; box-shadow: var(--ring); }

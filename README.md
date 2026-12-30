@@ -437,6 +437,7 @@ cd backend && python3 -m pytest tests -q
   否则由代码拒绝并写 `egress.denied` 审计；局域网地址须加入 `security.local_endpoints` 白名单。
   新建机密库自动启用 `strict` 去标识化；库升密会同步提升存量低密级文档，降密不会自动降低单篇已标注密级。
   `/api/health.egress.confidential_kbs` 仅给出机密库数量（不含库名），前端据是否存在机密库显示对应提示。
+  「管理与审计」页标题右侧的 **?** 按钮可打开 `frontend/static/admin-guide.html` 设置教程，逐项说明密级、ACL、角色、评测指标与英文选项含义。
 
 ## 📊 评测与闸门
 

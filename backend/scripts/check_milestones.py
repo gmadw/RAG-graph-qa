@@ -93,11 +93,20 @@ def collect() -> dict:
     js = (ROOT / "frontend/static/app.js").read_text(encoding="utf-8")
     ui_required = ["id=\"view-admin\"", "id=\"admin-users\"", "id=\"admin-acl\"",
                    "id=\"admin-evals\"", "id=\"admin-audit\"", "id=\"admin-health\"",
-                   "id=\"kb-sensitivity\"", "id=\"kb-sens-badge\""]
+                   "id=\"kb-sensitivity\"", "id=\"kb-sens-badge\"",
+                   "id=\"btn-admin-guide\"", "href=\"/static/admin-guide.html\""]
     ui_js = ["loadAdminView", "changeKbSensitivity", "confidential_kbs", "sens-select"]
-    lost_ui = [x for x in ui_required if x not in html] + [x for x in ui_js if x not in js]
+    guide_path = ROOT / "frontend/static/admin-guide.html"
+    guide = guide_path.read_text(encoding="utf-8") if guide_path.is_file() else ""
+    guide_terms = ["default_sensitivity", "off", "basic", "strict", "viewer", "editor", "admin",
+                   "read", "write", "hybrid", "recall@6", "mrr@10", "trace_id", "allow", "deny",
+                   "single", "team", "inline", "worker", "clearance", "fail-closed", "FAQ"]
+    lost_ui = ([x for x in ui_required if x not in html]
+               + [x for x in ui_js if x not in js]
+               + ([] if guide else ["frontend/static/admin-guide.html"])
+               + [f"教程缺术语:{x}" for x in guide_terms if x not in guide])
     checks.append(_check("frontend.admin_ui", not lost_ui,
-                         "管理页/密级入口齐备" if not lost_ui else "缺失：" + ", ".join(lost_ui)))
+                         "管理页/密级入口/设置教程齐备" if not lost_ui else "缺失：" + ", ".join(lost_ui)))
 
     cfg = config.get_settings()
     expected = {

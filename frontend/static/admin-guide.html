@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>管理与审计设置教程 · 知识库问答</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0e14; --bg-inset: #070a0f; --panel: #10141c; --panel-2: #171e29;
+    --border: #202836; --border-strong: #2e3950; --text: #e3e9f2; --text-2: #b9c3d3;
+    --muted: #8f9bab; --accent: #4f8cff; --accent-text: #9cc2ff; --accent-dim: rgba(79,140,255,.15);
+    --green: #3dd68c; --red: #f87171; --yellow: #e7c25f;
+    --radius-sm: 7px; --radius: 10px;
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  body { background: var(--bg); color: var(--text); font-family: var(--font); margin: 0; }
+  a { color: var(--accent-text); }
+  .guide-wrap { max-width: 980px; margin: 0 auto; padding: 28px 24px 80px; line-height: 1.75; }
+  .guide-top { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+    border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 22px; }
+  .guide-top h1 { margin: 0 0 4px; font-size: 24px; }
+  .guide-top .sub { color: var(--muted); font-size: 13px; }
+  .guide-toc { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 20px; margin-bottom: 28px; }
+  .guide-toc b { display: block; margin-bottom: 6px; font-size: 14px; }
+  .guide-toc ol { margin: 0; padding-left: 22px; columns: 2; column-gap: 28px; font-size: 13px; }
+  .guide-toc li { break-inside: avoid; margin: 3px 0; }
+  .guide section { margin: 0 0 34px; }
+  .guide h2 { font-size: 19px; margin: 0 0 6px; padding-left: 10px; border-left: 3px solid var(--accent); }
+  .guide h3 { font-size: 15px; margin: 22px 0 8px; color: var(--text); }
+  .guide p { color: var(--text-2); font-size: 14px; margin: 8px 0; }
+  .guide ul, .guide ol { color: var(--text-2); font-size: 14px; padding-left: 22px; }
+  .guide li { margin: 5px 0; }
+  .guide table { width: 100%; border-collapse: collapse; margin: 12px 0 18px; font-size: 13px; }
+  .guide th, .guide td { border: 1px solid var(--border); padding: 8px 11px; text-align: left; vertical-align: top; }
+  .guide th { background: var(--panel-2); color: var(--text); font-weight: 600; white-space: nowrap; }
+  .guide td { color: var(--text-2); background: var(--panel); }
+  .guide code { font-family: var(--mono); font-size: 12px; background: var(--panel-2);
+    border: 1px solid var(--border); border-radius: 4px; padding: 1px 5px; color: var(--accent-text); }
+  .guide .note, .guide .warn, .guide .ok {
+    padding: 10px 14px; border-radius: var(--radius-sm); font-size: 13px; margin: 12px 0;
+    border: 1px solid var(--border-strong); background: var(--panel); color: var(--text-2);
+  }
+  .guide .note { border-left: 3px solid var(--accent); }
+  .guide .warn { border-left: 3px solid var(--yellow); background: rgba(245,158,11,.08); }
+  .guide .ok { border-left: 3px solid var(--green); background: rgba(61,214,140,.07); }
+  .guide .steps { counter-reset: s; list-style: none; padding-left: 0; }
+  .guide .steps li { counter-increment: s; position: relative; padding-left: 34px; }
+  .guide .steps li::before { content: counter(s); position: absolute; left: 0; top: 1px;
+    width: 22px; height: 22px; border-radius: 50%; background: var(--accent-dim);
+    color: var(--accent-text); font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center; }
+  .guide .term { font-weight: 600; color: var(--text); }
+  .guide .back-link { display: inline-block; padding: 7px 14px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong); background: var(--panel-2); color: var(--text);
+    text-decoration: none; font-size: 13px; white-space: nowrap; }
+  .guide .back-link:hover { border-color: var(--accent); color: var(--accent-text); }
+  @media (max-width: 700px) { .guide-toc ol { columns: 1; } .guide table { display: block; overflow-x: auto; } }
+</style>
+</head>
+<body>
+<div class="guide-wrap guide">
+
+  <div class="guide-top">
+    <div>
+      <h1>管理与审计设置教程</h1>
+      <div class="sub">对应主界面「管理与审计」页 · 逐项说明设置方法、英文选项含义与适用场景</div>
+    </div>
+    <a class="back-link" href="javascript:void(0)" id="btn-back" onclick="if(history.length>1)history.back();else location.href='/'">← 返回管理与审计</a>
+  </div>
+
+  <div class="guide-toc">
+    <b>目录</b>
+    <ol>
+      <li><a href="#basics">先读：谁可以用、三条核心概念</a></li>
+      <li><a href="#acl">知识库密级与 ACL（含 off/basic/strict、read/write/admin）</a></li>
+      <li><a href="#users">用户（viewer / editor / admin、clearance）</a></li>
+      <li><a href="#evals">评测与闸门（hybrid、recall@6、mrr@10、gate）</a></li>
+      <li><a href="#audit">审计查询（allow/deny、trace_id、JSONL）</a></li>
+      <li><a href="#health">系统状态（single/team、inline/worker、L3 托管）</a></li>
+      <li><a href="#glossary">英文术语速查表</a></li>
+      <li><a href="#faq">常见问题与排查</a></li>
+    </ol>
+  </div>
+
+  <section id="basics">
+    <h2>1. 先读：谁可以用、三条核心概念</h2>
+    <p><span class="term">访问权限</span>：本页仅对管理员显示。默认 <code>auth.mode=single</code>（本机单用户）时所有功能可见；切换为 <code>team</code> 后，仅 <code>role=admin</code> 的账号可见，普通成员看不到本页入口，直接调用接口也会被拒绝（403）。</p>
+    <p>理解本页前只需记住三个概念，后面所有选项都是它们的组合：</p>
+    <table>
+      <tr><th>概念</th><th>英文 / 字段</th><th>一句话说明</th></tr>
+      <tr><td>密级</td><td><code>sensitivity</code> / <code>clearance</code></td><td>数据分 1/2/3 级（L1 普通、L2 机密、L3 绝密）；人也有密级上限，只能看到 ≤ 自己密级的文档。</td></tr>
+      <tr><td>权限</td><td><code>ACL</code> / <code>role</code></td><td>决定「能读哪个库、能不能上传/删除/改设置」。角色是全局身份，ACL 是知识库级的细粒度授权。</td></tr>
+      <tr><td>出域</td><td><code>egress</code> / <code>local</code> vs <code>cloud</code></td><td>数据能否发给外部模型或联网搜索。机密/绝密库强制只允许本机模型（如 Ollama），禁止联网。</td></tr>
+    </table>
+    <div class="note"><b>所有设置都会写审计</b>：谁在什么时候改了什么，都会进入不可篡改的哈希链，可在「审计查询」页用 <code>trace_id</code> 还原全过程。</div>
+  </section>
+
+  <section id="acl">
+    <h2>2. 知识库密级与 ACL</h2>
+
+    <h3>2.1 默认密级（default_sensitivity）——「机密」到底怎么判定</h3>
+    <p><b>怎么设置</b>：在「知识库密级与 ACL」标签选择知识库 → 在「默认密级」下拉选 1/2/3 → 点「保存密级与策略」；也可在「文档库」顶部点「设置密级」，或新建知识库时直接选择。单篇文档密级在文档列表的「密级」列下拉单独调整。</p>
+    <table>
+      <tr><th>选项</th><th>英文 / 含义</th><th>适用场景</th><th>系统自动动作</th></tr>
+      <tr><td><b>L1 普通</b> = 1</td><td>Level 1 · 内部普通资料</td><td>产品手册、公开文档、技术笔记、可发给云端模型处理的内容</td><td>允许云端模型端点与联网搜索；去标识化可关闭</td></tr>
+      <tr><td><b>L2 机密</b> = 2</td><td>Level 2 · Confidential</td><td>合同、客户资料、内部经营数据、员工信息</td><td>强制 LLM/Embedding/Rerank/OCR 全为本地端点；禁止联网搜索；新建库自动 <code>strict</code> 脱敏；云端端点触发 <code>egress.denied</code> 拦截</td></tr>
+      <tr><td><b>L3 绝密</b> = 3</td><td>Level 3 · Top Secret</td><td>核心配方、密钥相关材料、高敏个人数据、受监管资料</td><td>同 L2，且仅 <code>clearance=3</code> 的用户可见；建议搭配本地全离线部署</td></tr>
+    </table>
+    <div class="warn"><b>判定规则</b>：只要知识库 <code>default_sensitivity ≥ 2</code>，或库内任意文档 <code>sensitivity ≥ 2</code>，就视为存在机密库，出域保护立即生效。顶部横幅会提示「检测到 N 个机密/绝密知识库」，<code>/api/health</code> 只报告数量不暴露库名。</div>
+    <ul>
+      <li><b>调高库密级</b>（如 L1→L2）：库内所有低于新密级的存量文档会被同步提升，防止机密内容滞留在低密级；同时失效检索缓存、写 <code>kb.sensitivity.update</code> 审计。</li>
+      <li><b>调低库密级</b>（如 L3→L1）：<b>不会</b>自动降低单篇文档已标注的高密级，避免误操作把某篇机密文档暴露出去；如需下调，请逐篇在文档列表调整。</li>
+      <li><b>局域网模型地址</b>（如 <code>http://192.168.1.16:11434</code>）默认从严判为云端，需要在「模型设置 → 本地端点白名单」<code>security.local_endpoints</code> 显式加入才视为本地。</li>
+    </ul>
+
+    <h3>2.2 去标识化策略（redaction_policy）——off / basic / strict</h3>
+    <p><b>怎么设置</b>：同密级一起保存；也可在新建知识库弹窗选择。受「模型设置 → 去标识化总开关」<code>redaction.enabled</code>（默认开启）控制：总开关关闭时，所有库的策略都不生效。</p>
+    <table>
+      <tr><th>选项</th><th>英文 / 含义</th><th>识别并替换的内容</th><th>适用场景</th></tr>
+      <tr><td><code>off</code></td><td>关闭</td><td>不替换，原文照常入库</td><td>无个人信息的公开资料；存量库默认 off，避免升级后原语料被改写</td></tr>
+      <tr><td><code>basic</code></td><td>基础</td><td>中国大陆手机号、邮箱、IPv4，稳定替换为 <code>[手机号_1]</code> 等</td><td>含联系方式但不含证件的业务文档，希望降低日常泄露面</td></tr>
+      <tr><td><code>strict</code></td><td>严格</td><td>basic 全部 + 18 位身份证（校验位验证）、16–19 位银行卡（Luhn 校验）</td><td>机密/绝密库默认推荐；人事、财务、合同、客服记录</td></tr>
+    </table>
+    <div class="note"><b>稳定替换</b>：同一篇文本里同一号码始终替换成同一个占位符（如 <code>[手机号_1]</code>），便于保持上下文连贯；系统<b>不保存反查映射表</b>。去标识化 ≠ 匿名化：向量仍可能保留语义特征，数据目录仍需磁盘 encryption（BitLocker/FileVault）与文件权限保护。</div>
+
+    <h3>2.3 知识库访问成员（ACL）——principal_type / principal_id / permission</h3>
+    <p><b>怎么设置</b>：选择知识库 → 填「主体类型」「主体标识」「权限」→ 点「添加/更新权限」；已有条目点「移除」。<b>系统管理员（admin）默认可访问全部知识库</b>，ACL 主要用于给非 admin 用户授权。</p>
+    <table>
+      <tr><th>字段 / 选项</th><th>英文含义</th><th>怎么填 / 适用场景</th></tr>
+      <tr><td><code>principal_type = user</code></td><td>按用户授权</td><td>主体标识填<b>用户数字 ID</b>（在「用户」标签列表可见 <code>#id</code>）。适合给某一个人单独开权限。</td></tr>
+      <tr><td><code>principal_type = role</code></td><td>按角色授权</td><td>主体标识填 <code>viewer</code> / <code>editor</code> / <code>admin</code>。适合给整类角色开放同一个库，人多了不用逐人加。</td></tr>
+      <tr><td><code>permission = read</code></td><td>只读</td><td>可问答、检索、看图谱/笔记，不能上传、删除或改配置。适合普通查阅人员。</td></tr>
+      <tr><td><code>permission = write</code></td><td>可写</td><td>在 read 基础上可上传、重解析、删单文档、重建图谱。适合资料维护者。</td></tr>
+      <tr><td><code>permission = admin</code></td><td>库管理员</td><td>可管理该库 ACL 与设置。<b>team 模式下授予 admin 需复认证（口令 + 确认串），双管理员部署还需另一名 admin 批准</b>。</td></tr>
+    </table>
+    <div class="warn"><b>空 ACL 不等于全员可读</b>：系统遵循 fail-closed（默认拒绝）原则。非 admin 用户若没有任何匹配的 ACL 条目，检索直接返回空结果，绝不回退成「全库可读」。新增知识库后，记得给需要访问的人加 <code>read</code> 或 <code>write</code>。</div>
+  </section>
+
+  <section id="users">
+    <h2>3. 用户（viewer / editor / admin、clearance）</h2>
+    <p><b>怎么设置</b>：切到「用户」标签 → 填写用户名、口令、角色、密级 → 点「创建」；列表中可直接改角色或「禁用/启用」。仅在 <code>auth.mode=team</code> 时生效。</p>
+    <table>
+      <tr><th>字段 / 选项</th><th>英文 / 含义</th><th>适用场景</th></tr>
+      <tr><td><code>username</code></td><td>登录账号</td><td>英文/数字用户名，用于登录和审计记录</td></tr>
+      <tr><td><code>password</code></td><td>登录口令</td><td>使用 <code>scrypt</code> 加独立盐哈希存储，系统不保存明文；遗忘可由管理员用 <code>auth_admin.py reset-password</code> 重置</td></tr>
+      <tr><td><code>role = viewer</code></td><td>查看者</td><td>只读检索问答，需库 <code>read</code> 授权；适合普通员工、旁听账号</td></tr>
+      <tr><td><code>role = editor</code></td><td>编辑者</td><td>可上传/重解析/删单文档，需库 <code>write</code> 授权；适合资料管理员</td></tr>
+      <tr><td><code>role = admin</code></td><td>管理员</td><td>可访问全部知识库、进入本页、改模型与审计设置；数量应尽量少</td></tr>
+      <tr><td><code>clearance = 1 / 2 / 3</code></td><td>密级上限（Clearance）</td><td>用户能看到的最高文档密级：<code>1</code> 只看 L1，<code>2</code> 可看 L1/L2，<code>3</code> 可看全部。即使有库 read 权限，L3 文档对 <code>clearance=1</code> 仍不可见</td></tr>
+      <tr><td><code>disabled</code></td><td>禁用</td><td>离职/停用账号时点「禁用」：会话与 Token 立即失效，但历史审计与会话记录保留，便于追溯</td></tr>
+    </table>
+    <div class="note">建议采用「最小权限」：先用 <code>viewer</code>，确有资料维护需求再升 <code>editor</code>；机密库的访问者还需相应 <code>clearance</code>。两步权限同时满足才能看到内容（库 ACL ∧ 密级）。</div>
+  </section>
+
+  <section id="evals">
+    <h2>4. 评测与闸门（hybrid / recall@6 / mrr@10 / gate）</h2>
+    <p><b>怎么设置</b>：切到「评测与闸门」→ 选检索模式、题目上限、是否包含生成 → 点「运行评测」；下方列出历史评测记录与闸门结论。评测使用 <code>backend/evals/golden/baseline.jsonl</code> 题目集，不依赖外部模型时先做检索评测即可。</p>
+
+    <h3>4.1 检索模式（mode）</h3>
+    <table>
+      <tr><th>选项</th><th>英文 / 原理</th><th>适用场景</th></tr>
+      <tr><td><code>hybrid</code></td><td>混合：向量 + BM25 + 图谱三路召回，加权 RRF 融合，可选 rerank 重排</td><td><b>默认推荐</b>。兼顾语义理解与关键词/专名精确命中</td></tr>
+      <tr><td><code>vector</code></td><td>稠密向量检索（Embedding 语义相似度）</td><td>问法口语化、同义改写、概念解释；对专有名词/编号较弱</td></tr>
+      <tr><td><code>bm25</code></td><td>词法检索（SQLite FTS5 + 中文 bigram 分词）</td><td>调试与对比：查精确术语、型号、人名；排查「关键词明明在文档里却没召回」</td></tr>
+      <tr><td><code>graph</code></td><td>知识图谱多跳检索（实体关系扩展）</td><td>「A 和 B 的关系」「沿链路推理」类问题</td></tr>
+      <tr><td><code>graph_read</code></td><td>图谱解读：向量/BM25 兜底 + 子图叙述</td><td>希望模型沿实体档案与多跳路径给出解释</td></tr>
+      <tr><td><code>insights</code></td><td>图谱洞察：从关系网络中提炼关联</td><td>查看领域概念整体结构、知识缺口</td></tr>
+    </table>
+
+    <h3>4.2 运行参数</h3>
+    <ul>
+      <li><b>题目上限（limit）</b>：本次只跑前 N 道 golden 题，用于快速冒烟；正式基线跑全量。</li>
+      <li><b>包含生成与引用校验（generate）</b>：不勾选只测检索速度与召回（快、不花钱）；勾选后会真实调用 LLM 生成回答，并统计引用支持率、拒答率、token 消耗。</li>
+      <li><b>LLM 裁判（<code>--judge</code>）</b>：命令行评测可加 <code>--judge</code> 计算 <code>faithfulness</code>，记录裁判模型与 prompt 哈希；失败自动降级不影响主流程。</li>
+    </ul>
+
+    <h3>4.3 指标词典（看懂评测报告的每一列）</h3>
+    <table>
+      <tr><th>指标</th><th>英文全称 / 含义</th><th>怎么读、目标</th></tr>
+      <tr><td><code>recall@6</code></td><td>Recall at 6 · 前 6 条结果命中任一标准分块的题目占比</td><td>最核心的召回指标；≥ 0.85，建议 ≥ 0.90</td></tr>
+      <tr><td><code>doc_recall@6</code></td><td>Document Recall at 6 · 前 6 条命中标准文档的占比</td><td>关心「找对文件」时看它；≥ 0.90</td></tr>
+      <tr><td><code>mrr@10</code></td><td>Mean Reciprocal Rank · 首个正确结果排名倒数的均值</td><td>越靠前分越高：第 1 名=1.0、第 2 名=0.5；≥ 0.70</td></tr>
+      <tr><td><code>ndcg@10</code></td><td>Normalized Discounted Cumulative Gain · 考虑排序位置的折损增益</td><td>综合衡量前 10 条整体排序质量</td></tr>
+      <tr><td><code>citation_support_rate</code></td><td>引用支持率 · 带 <code>[n]</code> 的句子被所引片段支撑的比例</td><td>防「幻觉引用」；≥ 0.95</td></tr>
+      <tr><td><code>citation_coverage</code></td><td>引用覆盖率 · 事实句带有效引用的比例</td><td>防「无依据下结论」；enforce 模式 ≥ 0.95</td></tr>
+      <tr><td><code>faithfulness</code></td><td>忠实度 · LLM 裁判打分 0 / 0.5 / 1</td><td>启用裁判时出现；≥ 0.90</td></tr>
+      <tr><td><code>abstention_accuracy</code></td><td>拒答准确率 · 本无答案的题正确拒答的比例</td><td>越高越不胡编；≥ 0.80</td></tr>
+      <tr><td><code>false_answer_rate</code></td><td>错误作答率 · 无答案题仍编造回答的比例</td><td>越低越好；≤ 0.10</td></tr>
+      <tr><td><code>p50 / p95 latency_ms</code></td><td>50% / 95% 分位端到端延迟（毫秒）</td><td>p95 反映慢请求；不应超过基线 × 1.5</td></tr>
+    </table>
+
+    <h3>4.4 闸门（gate）与配置回滚</h3>
+    <p><b>Gate（质量闸门）</b>：把本次 run 与人工确认的基准 <code>baseline.json</code> 及上一良好 run 对比；任一硬阈值不达标或相对回归超限 → 闸门失败。此时通过「模型设置」提交的高危模型/端点变更不会生效（保持 <code>candidate</code> 或写 <code>config.rollback</code> 丢弃），避免换模型把召回打崩。</p>
+    <div class="warn"><code>baseline.json</code> 中的 <code>confirmed</code> 需由人在真实语料上标注 ≥200 条 golden 并实测后人工改为 <code>true</code> 并提交 Git；在此之前闸门按设计拒绝放行，中文提示「基线未人工确认」，这不是故障。</div>
+    <p><b>版本状态词</b>：<code>draft</code>=草稿（未生效）、<code>candidate</code>=候选（待评测通过）、<code>active</code>=当前生效、<code>retired</code>=已退役旧版、<code>rolled_back</code>=已回退、<code>unverified</code>=无确认基线时直接生效但未评测。</p>
+  </section>
+
+  <section id="audit">
+    <h2>5. 审计查询（allow / deny、trace_id、JSONL）</h2>
+    <p><b>怎么设置</b>：切到「审计查询」→ 填过滤条件（动作、操作人、<code>trace_id</code>）→ 点「查询」；点「校验哈希链」检查是否有人篡改；填月份（如 <code>2026-12</code>）可导出该月 JSONL。</p>
+    <table>
+      <tr><th>字段 / 选项</th><th>英文 / 含义</th><th>用途</th></tr>
+      <tr><td><code>action</code></td><td>动作名，如 <code>kb.delete</code>、<code>egress.denied</code></td><td>按事件类型筛选；留空查全部</td></tr>
+      <tr><td><code>actor</code></td><td>操作人（用户名或用户 ID）</td><td>追溯「谁做的」</td></tr>
+      <tr><td><code>trace_id</code></td><td>追踪 ID（每个请求唯一生成并回写响应头 <code>X-Trace-Id</code>）</td><td>把一次请求里的所有事件串成完整时间线，用于事故复盘</td></tr>
+      <tr><td><code>decision = allow / deny</code></td><td>允许 / 拒绝</td><td>查越权拦截、出域拦截、审批驳回等「拒绝事件」时选 <code>deny</code></td></tr>
+      <tr><td><code>result = ok / error</code></td><td>成功 / 失败</td><td>区分「被策略拒绝」与「执行出错」</td></tr>
+      <tr><td>校验哈希链</td><td><code>verify_chain</code></td><td>每条审计含 <code>prev_hash</code> 与 <code>entry_hash</code>（SHA-256 链）；数据库触发器禁止 UPDATE/DELETE，任一篡改都能定位到具体 <code>id</code></td></tr>
+      <tr><td>导出 JSONL</td><td>按 <code>YYYY-MM</code> 导出月度文件</td><td>含 header（<code>first_prev_hash</code>）与 footer（<code>last_entry_hash</code>），可离线存档。<b>team 模式须在「复认证口令」填本人口令</b></td></tr>
+    </table>
+    <p><b>12 个必填字段</b>：<code>ts</code> 时间、<code>actor_user_id</code>/<code>actor_name</code> 操作人、<code>agent_id</code>/<code>delegation_chain</code> 代理链路、<code>app_version</code> 版本、<code>action</code>/<code>tool</code> 动作与工具、<code>params</code>（敏感键自动打码 <code>***</code>）、<code>policy_version</code>、<code>trace_id</code>、<code>prev_hash</code>/<code>entry_hash</code> 链字段。</p>
+    <p><b>常见动作中文对照</b>：<code>auth.login/logout/setup</code> 登录/登出/初始化；<code>user.create/update/disable</code> 用户管理；<code>kb.create/update/delete/acl.update/sensitivity.update</code> 知识库与权限变更；<code>doc.upload/ingest/delete/reprocess/sensitivity.update</code> 文档操作；<code>approval.request/decide/consume/expire</code> 审批流程；<code>egress.denied</code> 出域拦截；<code>config.rollback</code> 配置回滚；<code>citation.replace/abstain</code> 引用兜底/拒答；<code>job.failed</code> 任务失败；<code>mcp.&lt;tool&gt;</code> MCP 工具调用。</p>
+    <div class="note">留存默认 <code>audit.retention_days=1095</code> 天（下限 180），<code>audit.auto_prune=false</code>（只归档不删）。显式开启自动清理也只会删除<b>已完整导出月度 JSONL</b> 的过期记录，并在链尾追加 <code>audit.prune</code> 锚点保持链连续。</div>
+  </section>
+
+  <section id="health">
+    <h2>6. 系统状态（single/team、inline/worker、L3 托管）</h2>
+    <p>本标签只读展示 <code>/api/health</code> 聚合状态，不含知识库名称与文件内容，可安全用于日常巡检。</p>
+    <table>
+      <tr><th>显示项</th><th>英文 / 含义</th><th>正常值与异常处理</th></tr>
+      <tr><td>版本 / 认证模式</td><td><code>auth_mode = single / team</code></td><td>默认 single；非回环监听强制 team</td></tr>
+      <tr><td>数据库</td><td><code>user_version=2</code>、<code>wal</code>（Write-Ahead Logging）</td><td>WAL 表示并发读写模式；版本 2 为当前架构</td></tr>
+      <tr><td>审计链</td><td><code>chain_ok</code></td><td>应为「连续」；若失败立即用「审计查询 → 校验哈希链」定位 <code>first_bad_id</code></td></tr>
+      <tr><td>任务</td><td><code>jobs.mode = inline / worker</code>、<code>pending</code>、<code>failed</code></td><td>inline 为测试/排障模式，worker 为后台线程；<code>failed</code> 持续增长看文档解析错误或模型端点</td></tr>
+      <tr><td>同步</td><td><code>sync_breaches</code>（SLA 超时数）</td><td>文件夹库超过 <code>freshness_sla_minutes</code> 未同步时告警；点「重扫目录」可手动补扫</td></tr>
+      <tr><td>出域</td><td><code>local_ready</code>、<code>confidential_kbs</code></td><td>存在机密库且 <code>local_ready=否</code> → 切换 Ollama 等本地模型</td></tr>
+      <tr><td>引用校验</td><td><code>citations.mode = off / warn / enforce / strict_stream</code></td><td>off=只按旧逻辑；warn=校验只提示（默认）；enforce=不通过时替换为带引用原文摘录；strict_stream=先校验再推送流式内容</td></tr>
+      <tr><td>L3 托管</td><td><code>authority.managed</code>（托管自动动作是否启用）</td><td>24h 任务失败 &gt;3 或最近评测失败会自动降级为「已降级」，暂停定时同步/月度归档等托管动作，修复后恢复</td></tr>
+      <tr><td>检索漂移</td><td><code>monitor.degraded</code></td><td>golden 召回连续下滑、线上 top-5 均分低于 14 日均值 2σ、引用支持率 &lt;0.95 等触发；按提示检查数据/模型变更</td></tr>
+      <tr><td>FTS5 / BM25</td><td><code>fts5_available</code> / <code>bm25_enabled</code></td><td>SQLite 未编译 FTS5 时自动退回「向量+图谱」两路，BM25 模式不可用</td></tr>
+    </table>
+  </section>
+
+  <section id="glossary">
+    <h2>7. 英文术语速查表</h2>
+    <table>
+      <tr><th>术语</th><th>中文解释</th><th>在本项目里的位置</th></tr>
+      <tr><td><b>ACL</b> (Access Control List)</td><td>访问控制列表：按用户/角色给每个知识库单独授权</td><td>管理与审计 → 知识库密级与 ACL</td></tr>
+      <tr><td><b>AccessScope</b></td><td>一次请求的有效权限范围（可读库 + 密级上限），检索前统一收口</td><td>后端 <code>authz.py</code></td></tr>
+      <tr><td><b>Role</b> (viewer/editor/admin)</td><td>全局角色：查看者 / 编辑者 / 管理员</td><td>管理与审计 → 用户</td></tr>
+      <tr><td><b>Clearance</b></td><td>用户密级上限，决定能看到的最高文档密级</td><td>用户创建/编辑</td></tr>
+      <tr><td><b>Sensitivity</b></td><td>数据密级：1 普通 / 2 机密 / 3 绝密</td><td>知识库默认密级、单篇文档密级</td></tr>
+      <tr><td><b>Egress</b></td><td>数据出域：发送给外部模型或联网搜索</td><td>出域策略 <code>policy.py</code>、状态横幅</td></tr>
+      <tr><td><b>Local / Cloud</b></td><td>本地端点（环回/白名单） / 云端端点（外部 API）</td><td>模型设置 → 模型出域状态</td></tr>
+      <tr><td><b>Redaction</b></td><td>去标识化：用占位符替换手机号/身份证/邮箱等 PII</td><td><code>off / basic / strict</code></td></tr>
+      <tr><td><b>PII</b> (Personally Identifiable Information)</td><td>可识别个人身份的信息</td><td>去标识化规则</td></tr>
+      <tr><td><b>ZDR</b> (Zero Data Retention)</td><td>零数据留存承诺，供应商合同事项（待官方原文复核）</td><td><code>docs/security/vendor-data-policy.md</code></td></tr>
+      <tr><td><b>Token / Bearer</b></td><td>API 访问令牌；HTTP 请求头 <code>Authorization: Bearer rgq_…</code></td><td>团队模式与 MCP HTTP</td></tr>
+      <tr><td><b>Session / Cookie</b></td><td>浏览器登录会话，Cookie 只存哈希、服务端可撤销</td><td>团队模式登录</td></tr>
+      <tr><td><b>Scrypt</b></td><td>抗暴力破解口令哈希算法（带独立盐）</td><td>用户口令存储</td></tr>
+      <tr><td><b>RAG</b> (Retrieval-Augmented Generation)</td><td>检索增强生成：先从知识库找资料，再让模型依据资料回答</td><td>问答主流程</td></tr>
+      <tr><td><b>Embedding</b></td><td>向量化：把文本转成数值向量以计算语义相似度</td><td>向量模型设置、<code>embed_tag</code></td></tr>
+      <tr><td><b>BM25 / FTS5</b></td><td>经典词法相关性打分 / SQLite 全文检索扩展</td><td>中文 bigram 词法召回</td></tr>
+      <tr><td><b>RRF</b> (Reciprocal Rank Fusion)</td><td>倒数排名融合：按各路结果名次合并多路召回</td><td><code>hybrid</code> 混合检索</td></tr>
+      <tr><td><b>Rerank</b></td><td>重排序：对候选片段用专门模型二次精排</td><td>重排序模型设置</td></tr>
+      <tr><td><b>Golden Set / Baseline</b></td><td>人工标注的标准题集 / 人工确认的首份指标基线</td><td>评测与闸门</td></tr>
+      <tr><td><b>Gate</b></td><td>质量闸门：指标不达标则拦截配置/模型变更</td><td>评测与闸门</td></tr>
+      <tr><td><b>SLA</b> (Service Level Agreement)</td><td>服务时效目标，此处指同步新鲜度容忍时间</td><td><code>freshness_sla_minutes</code></td></tr>
+      <tr><td><b>TTL</b> (Time To Live)</td><td>有效期，如审批 30 分钟有效、会话 7 天有效</td><td>审批与登录</td></tr>
+      <tr><td><b>Trace ID</b></td><td>一次请求的唯一追踪编号</td><td>审计查询、响应头 <code>X-Trace-Id</code></td></tr>
+      <tr><td><b>Fail-closed</b></td><td>默认拒绝：权限不足/配置异常时不放行、不回退全量</td><td>ACL 与出域策略</td></tr>
+      <tr><td><b>Approval / Reauth</b></td><td>审批 / 复认证（再次输入本人口令并确认对象）</td><td>高危动作保护</td></tr>
+      <tr><td><b>WAL</b> (Write-Ahead Log)</td><td>SQLite 预写日志模式，提升并发读写稳定性</td><td>系统状态 → 数据库</td></tr>
+      <tr><td><b>JSONL</b></td><td>每行一条 JSON 的日志格式，便于归档与离线校验</td><td>审计导出</td></tr>
+    </table>
+  </section>
+
+  <section id="faq">
+    <h2>8. 常见问题与排查（FAQ）</h2>
+    <h3>Q1：为什么顶部提示「当前存在云端模型端点」？</h3>
+    <p>只说明当前 LLM/Embedding/Rerank/OCR 中有外部 API 端点。若没有 L2/L3 知识库，L1 内容可正常使用云端；一旦把某库设为机密/绝密，系统会立即拦截云端调用与联网搜索，需切换到 Ollama / llama.cpp / LM Studio 等本地端点。</p>
+    <h3>Q2：设为 L2 机密后问答报错怎么办？</h3>
+    <p>在「模型设置」把对话、向量、重排序、OCR 全部切到本地或环回端点；若使用局域网本机模型（例如 <code>192.168.1.16:11434</code>），把该地址加入 <code>security.local_endpoints</code> 白名单。可到「审计查询」按 <code>action=egress.denied</code> 查看被拦截的具体环节。</p>
+    <h3>Q3：给成员加了 ACL，为什么还是搜不到内容？</h3>
+    <p>需同时满足三个条件：① 角色非禁用且拥有该库 <code>read</code> 及以上的 ACL；② 用户 <code>clearance</code> ≥ 目标文档密级；③ 文档状态为「已完成」。三项任一不满足都会 fail-closed 返回空结果。</p>
+    <h3>Q4：为什么评测一直显示闸门未通过 / 未判定？</h3>
+    <p>先看是否「基线未人工确认」——当前 golden 集还是占位自检集，闸门按设计拒绝放行；需在真实语料上人工标注 ≥200 题并实测确认 <code>baseline.json</code>。若已有确认基线，查看失败项（如 <code>recall@6</code> 下降 &gt;2pp）并调回相关参数或 Prompt。</p>
+    <h3>Q5：删库、提密级、导出审计为什么要求输入口令？</h3>
+    <p>这些属于不可逆或权限放大动作。team 模式下必须复认证（本人口令 + 服务端推导的确认串，如知识库名），双管理员部署还需要另一名 admin 批准；执行时一次性消费 <code>approval_id</code> 并校验参数哈希，防止重放和参数调包。</p>
+    <h3>Q6：改了知识库密级，检索缓存会串数据吗？</h3>
+    <p>不会。密级/ACL 变更会递增 <code>acl_epoch</code> 并失效检索缓存，向量缓存键按权限签名分桶；下次请求立即按新密级过滤。</p>
+  </section>
+
+  <div style="text-align:center;margin-top:30px">
+    <a class="back-link" href="javascript:void(0)" onclick="if(history.length>1)history.back();else location.href='/'">← 返回管理与审计</a>
+  </div>
+</div>
+</body>
+</html>
