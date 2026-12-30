@@ -4,10 +4,49 @@
 所有检索均经 authz.doc_filter_sql 在 LIMIT 前下推 SQL 过滤。
 """
 
+import sqlite3
+
 from . import authz, db
 from .tokenize import fts_query, fts_tokens, zh_tokens
 
 SINGLE_CHAR_LIKE_LIMIT = 50
+_FTS5_OK: bool | None = None
+
+
+def probe_fts5() -> bool:
+    """探测当前 SQLite 是否编译了 FTS5；不依赖主库状态。"""
+    try:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE VIRTUAL TABLE _fts5_probe USING fts5(tokens)")
+            conn.execute("INSERT INTO _fts5_probe(tokens) VALUES('abc')")
+            conn.execute("SELECT -bm25(_fts5_probe) FROM _fts5_probe WHERE _fts5_probe MATCH '\"abc\"'").fetchone()
+            return True
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def available() -> bool:
+    return True if _FTS5_OK is None else _FTS5_OK
+
+
+def degraded() -> bool:
+    return available() is False
+
+
+def init_runtime() -> bool:
+    """启动时探测 FTS5；不可用时自动降级为旧两路检索并写审计与健康警告。"""
+    global _FTS5_OK
+    ok = probe_fts5()
+    _FTS5_OK = ok
+    if not ok:
+        from . import audit
+        audit.audit_event("bm25.unavailable", decision="deny", result="error",
+                          error="SQLite 不支持 FTS5，已回退向量+图谱两路检索",
+                          params={"fallback": "bm25_enabled=false"})
+    return ok
 
 
 def index_chunk(conn, chunk_id: int, text: str) -> None:
@@ -78,7 +117,7 @@ def rebuild_all() -> int:
 def bm25_search(query: str, top_k: int = 20, scope=None) -> list[dict]:
     """返回 [{"chunk_id","doc_id","text","score"}]；空权限返回 []。"""
     s = authz.resolve_scope(scope)
-    if not s.kb_ids or not (query or "").strip():
+    if degraded() or not s.kb_ids or not (query or "").strip():
         return []
     tokens = zh_tokens(query)
     if not tokens:

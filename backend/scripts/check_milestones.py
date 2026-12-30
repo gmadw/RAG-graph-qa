@@ -33,14 +33,15 @@ MILESTONE_FILES = {
            "tests/test_sync_jobs.py", "tests/test_redaction.py"],
     "G5": ["app/approvals.py", "app/authority.py", "app/policy.py", "app/monitor.py",
            "scripts/verify_audit.py", "scripts/check_milestones.py",
-           "tests/test_audit_approval.py", "tests/test_egress_policy.py", "tests/test_health.py"],
+           "tests/test_audit_approval.py", "tests/test_egress_policy.py", "tests/test_health.py",
+           "tests/test_compatibility_rollback.py"],
 }
 
 CLI_SCRIPTS = [
     "scripts/backup_db.py", "scripts/auth_admin.py", "scripts/rebuild_bm25.py",
     "scripts/backfill_offsets.py", "scripts/export_golden_candidates.py",
-    "scripts/check_acl.py", "scripts/verify_audit.py", "scripts/check_milestones.py",
-    "scripts/run_acceptance.py",
+    "scripts/check_acl.py",     "scripts/verify_audit.py", "scripts/check_milestones.py",
+    "scripts/run_acceptance.py", "scripts/rollback.py",
     "evals/run_eval.py", "evals/gate.py", "evals/promote_prompt.py",
 ]
 
@@ -52,7 +53,7 @@ BASELINE_DEPS = {
 CSS_TOKENS = ("--bg", "--panel", "--text", "--muted", "--accent", "--green", "--red", "--yellow")
 DOC_SECTIONS = {
     "README.md": ["权限与团队模式", "评测与闸门", "系统状态"],
-    "SECURITY.md": ["出域", "审批", "去标识化"],
+    "SECURITY.md": ["出域", "审批", "去标识化", "已知残余风险", "兼容、回滚与升级边界"],
 }
 
 
@@ -99,7 +100,9 @@ def collect() -> dict:
         "evals.gate_required": (True, (cfg.get("evals") or {}).get("gate_required", True)),
         "security.egress_enforce": (True, db.get_setting("security.egress_enforce", True)),
         "security.dual_approval": (False, db.get_setting("security.dual_approval", False)),
-        "audit.auto_prune": (False, False),  # 默认只归档不删
+        "audit.auto_prune": (False, audit.auto_prune()),  # 默认只归档不删
+        "retrieval.graph_read_use_bm25": (True, (cfg.get("retrieval") or {}).get("graph_read_use_bm25", True)),
+        "citations.judge": ("none", (cfg.get("citations") or {}).get("judge", "none")),
     }
     bad_switches = {k: {"expected": e, "actual": a}
                     for k, (e, a) in expected.items() if a != e}

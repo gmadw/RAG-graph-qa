@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from . import approvals, authority, db, config, config_snapshots, documents, folder_source, graph, jobs, monitor, notes, policy, rag, scheduler, auth, authz, audit
+from . import approvals, authority, bm25, db, config, config_snapshots, documents, folder_source, graph, jobs, monitor, notes, policy, prompts, rag, scheduler, auth, authz, audit
 from .providers import test_section, list_models, ProviderError
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -120,6 +120,10 @@ ALLOWED_SUFFIXES = folder_source.SUPPORTED_SUFFIXES
 @app.on_event("startup")
 def startup():
     db.init_db()
+    from . import bm25, prompts
+    if not bm25.init_runtime():
+        print("[degraded] SQLite 不支持 FTS5，已回退向量+图谱两路检索", flush=True)
+    prompts.ensure_seeded()
     _register_job_handlers()
     if not jobs.inline_mode():
         recovered = jobs.recover()
@@ -473,7 +477,12 @@ def health(probe: int = 0):
             "chain_ok": chain["ok"], "checked": chain["checked"],
             "first_bad_id": chain["first_bad_id"], "last_ts": last,
         },
-        "degraded": {"rerank_failed_5m": rerank_fails},
+        "degraded": {
+            "rerank_failed_5m": rerank_fails,
+            "fts5_available": bm25.available(),
+            "bm25_enabled": bool((cfg.get("retrieval") or {}).get("bm25_enabled", True)) and bm25.available(),
+            "bm25_fallback": not bm25.available(),
+        },
         "sync_breaches": anon_breaches,
         "authority": authority.l3_status(),
         "setup_required": auth.auth_mode() == "team" and auth.user_count() == 0,
@@ -842,8 +851,16 @@ def put_settings(cfg: SettingsIn, request: Request):
             db.set_setting("audit.retention_days", days)
             audit.audit_event("audit.retention.update", actor=p,
                               params={"before": old_days, "after": days})
-        else:
-            raise HTTPException(400, "audit 设置仅支持 retention_days")
+        if "auto_prune" in audit_cfg:
+            enabled = bool(audit_cfg["auto_prune"])
+            old_prune = audit.auto_prune()
+            db.set_setting("audit.auto_prune", enabled)
+            audit.audit_event("audit.auto_prune.update", actor=p,
+                              params={"before": old_prune, "after": enabled})
+            if enabled:
+                audit.prune_old(actor=p)
+        elif "retention_days" not in audit_cfg:
+            raise HTTPException(400, "audit 设置仅支持 retention_days/auto_prune")
     before = config.get_settings()
     gating = bool(data) and config_snapshots.gating_active() and config_snapshots.golden_dataset_path().is_file()
     if gating:
@@ -1925,6 +1942,41 @@ def create_prompt_version(name: str, body: PromptDraftIn, request: Request):
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"ok": True, "id": ver["id"], "version": ver["version"], "sha256": ver["sha256"]}
+
+
+class PromptRollbackIn(BaseModel):
+    version: int | None = None
+
+
+@app.post("/api/prompts/{name}/rollback")
+def rollback_prompt(name: str, body: PromptRollbackIn | None = None, request: Request = None):
+    p = _principal(request)
+    authz.require_admin(p)
+    from . import prompts
+    try:
+        ver = prompts.rollback(name, version=(body.version if body else None), actor=p)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "id": ver["id"], "version": ver["version"], "sha256": ver["sha256"]}
+
+
+@app.post("/api/config/snapshots/{snapshot_id}/rollback")
+def rollback_config(snapshot_id: int, request: Request):
+    p = _principal(request)
+    authz.require_admin(p)
+    try:
+        snap = config_snapshots.rollback(snapshot_id, actor=p)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "id": snap["id"], "status": snap["status"],
+            "active_embed_tag": config.active_embed_tag(config.get_settings())}
+
+
+@app.post("/api/index/embedding/rollback")
+def rollback_embedding(request: Request):
+    p = _principal(request)
+    authz.require_admin(p)
+    return {"ok": True, **config_snapshots.abort_embedding_transition(actor=p)}
 
 
 def _doc_name(doc_id: int, scope=None) -> str:

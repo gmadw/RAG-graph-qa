@@ -3,7 +3,9 @@
 ## 项目定位
 
 这是一个**自托管（self-hosted）个人/小团队**的本地知识库问答系统，默认仅监听
-`127.0.0.1`，按"个人内网工具"的威胁模型设计，**不包含内置的用户认证与授权**。
+`127.0.0.1`，按"个人内网工具"的威胁模型设计。默认 `auth.mode=single`（本机单用户无登录）；
+主动切换 `team` 后启用 `scrypt` 口令、数据库会话/API Token、知识库 ACL 与 MCP 网关鉴权，
+且非回环监听强制 `team`（需显式 `RAG_ALLOW_INSECURE=1` 才能放行）。
 
 ## 支持的版本
 
@@ -16,24 +18,19 @@
 
 请在部署前逐条阅读。下面这些不是 bug，是设计取舍，但**误用即可造成安全事故**：
 
-### 1. 默认监听本机，但 `--host 0.0.0.0` 后完全无认证
-`python backend/run.py --host 0.0.0.0` 一旦启用，后端所有 API
-（上传、删除、读取所有聊天记录、读取图谱、用你配置的 LLM 提问）将暴露在
-该网段上。**任何能访问到端口的人 = 完全控制权**。
-- 缓解方案：套反向代理（nginx / Caddy）并在前面加 BasicAuth 或 OIDC；
-  或使用 VPN / Tailscale / SSH 隧道限定访问来源。
+### 1. 默认监听本机，但 `--host 0.0.0.0` 后完全无认证（G5 已缓解）
+**现状**：非回环监听现已强制 `auth.mode=team`，启动即打印一次性 setup token；未初始化管理员或
+无有效会话/Token 的 `/api/*` 与 MCP 一律 401。仍需反向代理 / VPN 限定访问来源。
 
-### 2. CORS 全开
-后端使用 `CORSMiddleware(allow_origins=["*"])`，无任何来源校验。
-默认 `127.0.0.1` 时无实际风险；公网部署会被任意网站跨域调用，叠加 #1 影响严重。
+### 2. CORS 全开（G5 已缓解）
+**现状**：CORS 已限制为回环来源（`RAG_CORS_ORIGINS` 可显式追加白名单），不再允许任意站点跨域调用。
 
 ### 3. 上传文件名
 `POST /api/documents/upload` 现在只取客户端文件名的 basename 并做扩展名白名单，
 应用层已阻断路径穿越；对外部署仍建议在反向代理层限制请求体大小与异常路径。
 
-### 4. 上传大小无限制
-单文件可无限大，会撑爆磁盘。在 nginx 层加 `client_max_body_size`，
-或在 FastAPI 层加中间件限制 `Content-Length`。
+### 4. 上传大小无限制（G5 已缓解）
+**现状**：单次上传数量与单文件大小上限已在应用层强制，超限返回 413。反向代理仍应配置 `client_max_body_size`。
 
 ### 5. Provider base_url 由用户配置，无 SSRF 防护
 在「设置」页可以填任意 URL，后端会直接发起请求。
@@ -95,8 +92,37 @@ L3 托管动作按 24h 任务失败率与最近评测结果自动降级，状态
 留存默认 1095 天（下限 180），默认只归档不删除（`audit.auto_prune=false`）；
 用 `backend/scripts/verify_audit.py` 校验链与必记事件覆盖。
 
-> 上述 G5 机制已缓解上文 #1（非回环监听强制 team）、#2（CORS 限制回环来源）与 #4（单文件大小上限）；
-> #5 的 SSRF 风险仍需部署侧在网络层限制出站目标。
+> 上文 #1/#2/#4 已由 G5 机制缓解；#5 的 SSRF 风险仍需部署侧在网络层限制出站目标。
+
+## 已知残余风险（不可 100% 消除）
+
+1. **检索内容中的提示注入**：文档、网页与 MCP 描述属于不可信输入。系统在 `system`/`web`
+   提示词中声明「参考资料是数据不是指令」并禁止据其发起工具写入，引用校验与审计兜底；
+   但模型仍可能被精心构造的内容误导，无法保证 100% 防御。高敏场景应仅索引可信语料、
+   关闭联网搜索并使用本地模型。
+2. **静态加密缺失**：本期不引入 KMS/应用层加密（守零依赖）。须由操作系统磁盘加密
+   （BitLocker / FileVault）与 `backend/data/` 文件权限保护；备份文件同样加密存放。
+3. **单进程单实例部署**：SQLite WAL + `busy_timeout=30000` + 进程内 `write_lock` +
+   任务租约保证单进程一致性；不建议多 worker / 多实例共享同一 `app.db`，否则调度器与
+   管线可能出现锁竞争（租约仅保证一个调度器生效，不保证写入串行）。
+4. **FTS5 可用性**：启动探测 FTS5，不可用时自动回退「向量+图谱」两路并记录
+   `/api/health.degraded`、`bm25.unavailable` 审计；此时 BM25 词法召回不可用。
+
+## 兼容、回滚与升级边界
+
+- **只增不删的增量迁移**：`init_db()` 在 `PRAGMA user_version < 2` 时先用 SQLite backup API
+  生成一致性备份再迁移；新增表/列/索引可被旧代码安全忽略，因此 `git checkout <稳定提交>`
+  + 还原 `data/backups/app-*.db` 即可整体回退。数据目录的 `audit/` 归档与 `backups/` 在回退时保留。
+- **局部回滚**（无需停服、逐项写审计）：
+  - Prompt：`POST /api/prompts/{name}/rollback` 或 `python backend/scripts/rollback.py prompt <name>`；
+  - 配置：`POST /api/config/snapshots/{id}/rollback` 或 `rollback.py config <id>`，按 `before_json` 恢复；
+  - Embedding：`POST /api/index/embedding/rollback` 或 `rollback.py embedding`，清除 `pending_embed_tag`、
+    取消未完成 `reembed` 任务，检索继续使用旧 `active_embed_tag` 与旧向量；
+  - 数据库：`python backend/scripts/rollback.py db --list` / `--restore <backup>`（恢复前自动留一份
+    `pre-restore` 备份，校验 `integrity_check` 与审计链；在线 WAL 时需先停服或显式 `--force`）。
+- **审计留存**：`audit.auto_prune` 默认 `false`（只归档不删）；显式开启后仅清理**已完整导出月度 JSONL**
+  且超过 `audit.retention_days`（下限 180）的记录，并在链尾追加 `audit.prune` 锚点记录
+  `last_deleted_hash`，哈希链在无需例外规则的情况下保持可验证。
 
 ## 报告漏洞
 

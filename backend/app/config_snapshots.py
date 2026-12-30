@@ -138,3 +138,64 @@ def complete_embedding_transition(*, actor=None) -> str:
         jobs.enqueue("reembed", doc_id=r["doc_id"], kb_id=r["kb_id"],
                      payload={"embed_tag": pending}, actor=actor, replace_pending=False)
     return pending
+
+
+def abort_embedding_transition(*, actor=None) -> dict:
+    """放弃待切换的 embedding 指针：保留旧 active_tag 与旧向量，取消未完成的 reembed 任务。"""
+    pending = str(db.get_setting("index.pending_embed_tag") or "").strip()
+    with db.write_lock:
+        cur = db.get_conn().execute(
+            "UPDATE ingestion_jobs SET status='cancelled', error='embedding rollback', finished_at=? "
+            "WHERE kind='reembed' AND status IN ('pending','running')", (time.time(),)
+        )
+        cancelled = cur.rowcount
+        db.get_conn().commit()
+    if pending:
+        db.set_setting("index.pending_embed_tag", "")
+        db.invalidate_search_cache()
+    active = config.active_embed_tag(config.get_settings())
+    audit.audit_event("embedding.rollback", actor=actor, params={
+        "aborted_tag": pending, "active_tag": active, "cancelled_jobs": cancelled,
+    })
+    return {"aborted_tag": pending, "active_tag": active, "cancelled_jobs": cancelled}
+
+
+def rollback(snapshot_id: int, *, actor=None) -> dict:
+    """按 config_snapshots.before_json 恢复生效配置，处理 embedding 指针并写 config.rollback。"""
+    row = db.get_conn().execute(
+        "SELECT * FROM config_snapshots WHERE id=?", (snapshot_id,)
+    ).fetchone()
+    if not row:
+        raise ValueError("配置快照不存在")
+    snap = dict(row)
+    if snap["status"] not in ("active", "candidate", "unverified"):
+        raise ValueError("仅 active/candidate/unverified 快照可回退")
+    before = json.loads(snap["before_json"] or "{}")
+    current = config.get_settings()
+    saved = db.get_setting("settings", {}) or {}
+    for section, sec_cfg in before.items():
+        if isinstance(sec_cfg, dict):
+            saved[section] = {**saved.get(section, {}), **sec_cfg}
+    target = {**current, **{s: {**current.get(s, {}), **v}
+                            for s, v in before.items() if isinstance(v, dict)}}
+    embedding_changed = config.embed_tag(current) != config.embed_tag(target)
+    db.set_setting("settings", saved)
+    if embedding_changed:
+        abort_embedding_transition(actor=actor)
+        db.set_setting("index.active_embed_tag", "")
+        db.invalidate_search_cache()
+    with db.write_lock:
+        db.get_conn().execute(
+            "UPDATE config_snapshots SET status='rolled_back', resolved_at=? WHERE id=?",
+            (time.time(), snapshot_id),
+        )
+        db.get_conn().commit()
+    audit.audit_event("config.rollback", actor=actor, resource_type="config_snapshot",
+                      resource_id=snapshot_id, params={
+                          "restored_sections": sorted(before),
+                          "embedding_reverted": embedding_changed,
+                          "active_embed_tag": config.active_embed_tag(config.get_settings()),
+                      })
+    return dict(db.get_conn().execute(
+        "SELECT * FROM config_snapshots WHERE id=?", (snapshot_id,)
+    ).fetchone())

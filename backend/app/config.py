@@ -304,7 +304,8 @@ def default_settings() -> dict:
         "sync": {"enabled": True, "interval_minutes": 15, "freshness_sla_minutes": 60},
         "scheduler": {"enabled": True, "tick_seconds": 30},
         "redaction": {"enabled": True},
-        "security": {"egress_enforce": True},
+        "security": {"egress_enforce": True, "dual_approval": False},
+        "audit": {"auto_prune": False},
         "provider_keys": {},
     }
     if os.environ.get("RAG_MOCK") == "1":

@@ -244,7 +244,7 @@ async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
 
         top_k = _effective_top_k(top_k, context_window_tokens(cfg.get("llm") or {}))
 
-    bm25_on = bool(rcfg.get("bm25_enabled", True))
+    bm25_on = bool(rcfg.get("bm25_enabled", True)) and not bm25_mod.degraded()
     cand_k = max(1, int(rcfg.get("candidate_k", 15)))
     bm25_k = max(1, int(rcfg.get("bm25_k", 20)))
     rr = cfg.get("rerank", {})

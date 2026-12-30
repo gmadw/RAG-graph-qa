@@ -463,7 +463,18 @@ python backend/scripts/backfill_offsets.py          # 分块原文偏移/页码�
 python backend/scripts/verify_audit.py              # 审计哈希链 + 必记事件覆盖 + 脱敏核查
 python backend/scripts/check_acl.py --suite backend/evals/acl_cases.json  # 越权验收 leak=0
 python backend/scripts/check_milestones.py          # G0–G5 排期里程碑与 DoD 可执行核查
+python backend/scripts/run_acceptance.py            # §5.3 全链路验收（含 --mock 与备份恢复演练）
+python backend/scripts/rollback.py db --list        # 列出可用历史备份与完整性
+python backend/scripts/rollback.py db --restore <备份文件>   # 停服后恢复数据库（自动留安全备份）
+python backend/scripts/rollback.py prompt system   # Prompt 回退到上一 active
+python backend/scripts/rollback.py embedding       # 放弃待切换 embedding 指针，保留旧索引
 ```
+
+**回滚口径**：迁移只增表/列、可被旧代码忽略；整体回退 = 停服 → `git checkout <稳定提交>` →
+`rollback.py db --restore <备份>`。局部回退见上方 `prompt` / `config` / `embedding` 命令及
+`POST /api/prompts/{name}/rollback`、`POST /api/config/snapshots/{id}/rollback`、
+`POST /api/index/embedding/rollback`（均需 admin，写审计）。全部功能开关与风险边界见
+`docs/upgrade-plan-2026-12.md` §6 与 `SECURITY.md`。
 
 任务持久化在 `ingestion_jobs`，重启后自动恢复未完成任务；文件夹来源知识库由 `scheduler.py` 每 30s
 检查到期同步并把状态写入 `sync_state`，超过 `sync.freshness_sla_minutes` 时 `/api/health.sync_breaches`

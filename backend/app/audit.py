@@ -218,22 +218,48 @@ def verify_chain(start_id: int = 1) -> dict:
     """从 start_id 起校验哈希链连续性，定位首个被篡改的记录。"""
     with db.write_lock:
         conn = db.get_conn()
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM audit_log ORDER BY id"
+        ).fetchall()]
+    # 找出最近一次受归档保护的清理锚点，用于桥接被删除的头部区间
+    prune_bridge = None
+    for row in rows:
+        if row["action"] != "audit.prune":
+            continue
+        try:
+            p = json.loads(row["params"] or "{}")
+            pids = p.get("pruned_ids") or []
+            h = p.get("last_deleted_hash")
+        except (ValueError, TypeError):
+            continue
+        if len(pids) == 2 and isinstance(h, str) and len(h) == 64:
+            prune_bridge = {"pruned_ids": [int(pids[0]), int(pids[1])], "hash": h}
+    filtered = [r for r in rows if r["id"] >= start_id]
+    if not filtered:
+        return {"ok": True, "checked": 0, "first_bad_id": None,
+                "last_id": start_id - 1, "last_hash": prune_bridge["hash"] if prune_bridge else GENESIS_HASH}
+    expected_prev = GENESIS_HASH
+    if prune_bridge and filtered[0]["id"] == prune_bridge["pruned_ids"][1] + 1:
+        expected_prev = prune_bridge["hash"]
+    else:
         prev = conn.execute(
             "SELECT entry_hash FROM audit_log WHERE id < ? ORDER BY id DESC LIMIT 1",
             (start_id,),
         ).fetchone()
         expected_prev = prev["entry_hash"] if prev else GENESIS_HASH
-        expected_id = start_id
-        checked = 0
-        rows = conn.execute(
-            "SELECT * FROM audit_log WHERE id >= ? ORDER BY id", (start_id,)
-        ).fetchall()
-    for row in rows:
+    expected_id = filtered[0]["id"]
+    if expected_id != start_id and not (
+        prune_bridge and start_id <= prune_bridge["pruned_ids"][1] + 1
+        and expected_id == prune_bridge["pruned_ids"][1] + 1
+    ):
+        return {"ok": False, "checked": 0, "first_bad_id": expected_id, "reason": "id 不连续"}
+    checked = 0
+    for row in filtered:
         rid = row["id"]
         checked += 1
         if rid != expected_id:
             return {"ok": False, "checked": checked - 1, "first_bad_id": rid, "reason": "id 不连续"}
-        if row["prev_hash"] != expected_prev or row["entry_hash"] != _entry_hash(dict(row)):
+        if row["prev_hash"] != expected_prev or row["entry_hash"] != _entry_hash(row):
             return {"ok": False, "checked": checked, "first_bad_id": rid}
         expected_prev = row["entry_hash"]
         expected_id += 1
@@ -259,7 +285,10 @@ REQUIRED_EVENTS = {
     "chat.ask": "current", "retrieve.preview": "current",
     "rerank.failed": "current", "egress.denied": "current",
     "monitor.drift": "conditional", "config.auto_rollback": "conditional",
-    "egress.disabled": "conditional",
+    "egress.disabled": "conditional", "audit.prune": "conditional",
+    "prompt.rollback": "conditional", "embedding.rollback": "conditional",
+    "bm25.unavailable": "conditional", "prompt.injection_guard": "conditional",
+    "db.restore": "conditional", "audit.auto_prune.update": "conditional",
     "approval.request": "current", "approval.decide": "current", "approval.expire": "current",
     "approval.reauth": "current", "approval.consume": "current",
     "audit.export": "current", "audit.archive": "current",
@@ -280,6 +309,76 @@ def retention_days() -> int:
         return max(180, int(db.get_setting("audit.retention_days", 1095)))
     except (TypeError, ValueError):
         return 1095
+
+
+def auto_prune() -> bool:
+    """默认 false（只归档不删）；可由 settings.audit.auto_prune 或扁平键显式开启。"""
+    val = db.get_setting("audit.auto_prune", None)
+    if val is None:
+        sec = db.get_setting("settings", {}) or {}
+        nested = sec.get("audit") if isinstance(sec, dict) else None
+        val = nested.get("auto_prune", False) if isinstance(nested, dict) else False
+    return bool(val)
+
+
+def prune_old(*, actor=None) -> dict:
+    """受归档保护的审计清理：仅删除已完整归档且超过 retention_days 的记录。
+
+    不清空链：保留区间最后一条记录改写为 `audit.prune` 锚点，prev_hash 接续前一条
+    entry_hash，重算 entry_hash；因此 verify_chain 在无任何例外的情况下仍连续。
+    若某月尚未归档，则该月记录一律不删除。
+    """
+    if not auto_prune():
+        return {"ok": True, "enabled": False, "pruned": 0, "anchor_id": None}
+    cutoff = time.time() - retention_days() * 86400
+    conn = db.get_conn()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT id, ts FROM audit_log WHERE ts < ? ORDER BY id", (cutoff,)
+    ).fetchall()]
+    if not rows:
+        return {"ok": True, "enabled": True, "pruned": 0, "anchor_id": None}
+    import datetime
+    months = sorted({datetime.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m") for r in rows})
+    missing_archives = [m for m in months if not (db.DATA_DIR / "audit" / f"audit-{m}.jsonl").is_file()]
+    eligible = [r for r in rows
+                if datetime.datetime.fromtimestamp(r["ts"]).strftime("%Y-%m") not in missing_archives]
+    if not eligible:
+        return {"ok": True, "enabled": True, "pruned": 0, "blocked_unarchived": missing_archives}
+
+    last_id = eligible[-1]["id"]
+    first_id = rows[0]["id"]
+    with db.write_lock:
+        conn = db.get_conn()
+        last_deleted = conn.execute(
+            "SELECT entry_hash FROM audit_log WHERE id=?", (last_id,)
+        ).fetchone()["entry_hash"]
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # 仅临时解除 DELETE 触发器；绝不 UPDATE 任何既有审计记录
+            conn.execute("DROP TRIGGER IF EXISTS audit_log_no_delete")
+            for part in db.in_batches([r["id"] for r in eligible]):
+                marks = ",".join("?" for _ in part)
+                conn.execute(f"DELETE FROM audit_log WHERE id IN ({marks})", tuple(part))
+            conn.execute("CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log "
+                         "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;")
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            conn.execute("CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log "
+                         "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;")
+            conn.commit()
+            raise
+    anchor = audit_event(
+        "audit.prune", actor=actor, resource_type="audit_export",
+        resource_id=f"{first_id}-{last_id}",
+        params={"pruned_ids": [first_id, last_id],
+                "last_deleted_hash": last_deleted,
+                "months": [m for m in months if m not in missing_archives],
+                "retention_days": retention_days(),
+                "archived_before_delete": True},
+    )
+    return {"ok": True, "enabled": True, "pruned": len(eligible),
+            "anchor_id": anchor["id"], "blocked_unarchived": missing_archives}
 
 
 def month_range(month: str) -> tuple[float, float]:
@@ -425,13 +524,16 @@ def export_month_jsonl(month: str, *, actor=None) -> tuple[str, int]:
 
 
 def archive_month(month: str, *, actor=None) -> dict:
-    """月度归档：默认只导出不删除（append-only 触发器保护），并写 audit.archive。"""
+    """月度归档：默认只导出不删除；仅在 audit.auto_prune=true 时执行受归档保护的清理。"""
     path, count = export_month_jsonl(month, actor=actor)
-    result = {"month": month, "path": path, "count": count,
-              "retention_days": retention_days(), "auto_prune": False}
+    pruning = auto_prune()
     audit_event("audit.archive", actor=actor, resource_type="audit_export",
                 resource_id=month, params={"month": month, "count": count,
-                                           "auto_prune": False})
+                                           "auto_prune": pruning})
+    result = {"month": month, "path": path, "count": count,
+              "retention_days": retention_days(), "auto_prune": pruning}
+    if pruning:
+        result["prune"] = prune_old(actor=actor)
     return result
 
 
