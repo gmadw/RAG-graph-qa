@@ -75,3 +75,16 @@ def test_milestone_cli_reports_auto_checks_and_manual_gates():
     assert "manual.golden_baseline" in {m["name"] for m in report["manual"]}
     assert "dependencies.no_new" in names and "css.tokens" in names
     assert audit.verify_chain()["ok"] is True
+
+
+def test_admin_guide_page_scrolls_independently_of_spa_shell():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    guide = (root / "frontend/static/admin-guide.html").read_text(encoding="utf-8")
+    css = (root / "frontend/static/style.css").read_text(encoding="utf-8")
+    assert "/static/style.css" in guide
+    assert "html, body { height: 100%; }" in css and "overflow: hidden;" in css
+    # 教程页内联样式位于外部样式表之后，必须覆盖 SPA 的固定高度与 overflow:hidden
+    assert guide.index("/static/style.css") < guide.index("html, body { height: auto;")
+    assert "overflow-y: auto" in guide
+    assert "height: auto" in guide

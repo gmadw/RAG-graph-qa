@@ -16,6 +16,8 @@
     --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Arial, sans-serif;
     --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
   }
+  /* 覆盖主应用 SPA 的 html/body 固定高度与 overflow:hidden；教程页为独立长文档，需整页滚动 */
+  html, body { height: auto; min-height: 100%; overflow-x: hidden; overflow-y: auto; overscroll-behavior-y: auto; }
   body { background: var(--bg); color: var(--text); font-family: var(--font); margin: 0; }
   a { color: var(--accent-text); }
   .guide-wrap { max-width: 980px; margin: 0 auto; padding: 28px 24px 80px; line-height: 1.75; }
