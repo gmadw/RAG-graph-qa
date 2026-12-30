@@ -31,3 +31,12 @@
 单管理员部署（`security.dual_approval=false`）以「复认证 + 证据包 + 审计」替代第二人，属于显式降级选择，需在部署说明中记录。
 
 **不对常规问答、上传、重解析设审批**，仅对不可逆或越权放大动作设审批；`evidence` 自动生成，避免审批疲劳。
+
+## 4. 实现口径（WP5 落地）
+
+- **模式边界**：`team` 模式对上表高危动作强制执行审批/复认证；`single` 模式为本机单管理员，仍生成证据包并落审计（`approval_id` / `evidence`），但不阻断本机操作，保证既有单机行为无回归。
+- **复认证**：发起高危动作必须重新输入本人口令 + 服务端推导的确认文本（删库为知识库名、批量删文档为「删除 N 篇文档」、提升密级为文件名、审计导出为月份）。确认文本不可由客户端自定义，复认证结果写 `approval.reauth`（不含口令明文）。
+- **审批状态机**：`pending → approved / rejected / expired → used`，30 分钟有效；`security.dual_approval` 未设置时按启用管理员数自适应（≥2 开启双人，1 人降级）；双人模式要求两个不同 admin 批准，自审与同一人重复批准均拒绝并写审计；过期由调度器每 tick 回收写 `approval.expire`。
+- **一次性原子消费**：执行接口必须携带 `approval_id`，在 `db.write_lock` 内校验状态、动作类型与 `payload_hash`（审批后改参数即拒绝），成功后置 `used`，写 `approval.consume`，杜绝重放与调包。
+- **证据包**：删库/批量删文档申请时自动调用 SQLite 在线备份生成回滚点，并记录文档/分块/实体统计与清单；ACL 提权记录新旧快照与影响主体数。
+- **L3 托管自动降级**：`app/authority.py` 每 tick 评估 24h `job.failed`（上限 3 次）、14 天累计失败与最近 `eval_run.gate_passed`；触发退出条件时自动关闭定时同步与月度归档等托管动作，写 `authority.l3_downgrade` / `authority.managed_denied` 并在 `/api/health.authority` 呈现；条件恢复后写 `authority.l3_restore`。无评测记录的新部署允许托管运行（`eval_ready=false`），一旦出现失败即降级。

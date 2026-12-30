@@ -296,7 +296,7 @@ def chunk_text(text: str, target: int = 500, overlap_reserved: bool = True) -> l
 
 async def process_document(doc_id: int, build_graph: bool = None):
 
-    from . import config, graph, notes
+    from . import config, graph, notes, policy
     from .providers import embed_texts, ProviderError
 
     doc = db.get_document(doc_id)
@@ -304,6 +304,9 @@ async def process_document(doc_id: int, build_graph: bool = None):
         return
     try:
         cfg = config.get_settings()
+        sens = max(int((db.get_kb(doc.get("kb_id")) or {}).get("default_sensitivity") or 0),
+                   int(doc.get("sensitivity") or 0))
+        policy.egress_check(sens, cfg=cfg)
         if build_graph is None:
             build_graph = cfg.get("graph", {}).get("build_on_upload", True)
 

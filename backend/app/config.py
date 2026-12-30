@@ -292,11 +292,19 @@ def default_settings() -> dict:
             "judge": "none",
             "min_lexical_support": 0.20,
         },
-        "evals": {"gate_required": True},
+        "evals": {"gate_required": True, "daily_hour": 3, "daily_generate": False,
+                  "monitor_enabled": True},
+        "monitor": {"thresholds": {
+            "recall_drop_pp": 2.0, "recall_baseline_gap_pp": 3.0,
+            "top5_sigma": 2.0, "rerank_jaccard": 0.6,
+            "abstain_rise_pp": 10.0, "citation_support_min": 0.95,
+            "job_failed_24h": 3,
+        }},
         "index": {"active_embed_tag": "", "pending_embed_tag": ""},
         "sync": {"enabled": True, "interval_minutes": 15, "freshness_sla_minutes": 60},
         "scheduler": {"enabled": True, "tick_seconds": 30},
-        "redaction": {"enabled": False},
+        "redaction": {"enabled": True},
+        "security": {"egress_enforce": True},
         "provider_keys": {},
     }
     if os.environ.get("RAG_MOCK") == "1":

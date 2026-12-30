@@ -18,6 +18,11 @@ async def embed_query(query: str):
 async def vector_search(query: str, top_k: int = 6, kb_id: int = None, scope=None):
 
     cfg = get_settings()
+    from . import authz, policy
+    policy.egress_check(
+        policy.max_sensitivity_for_scope(authz.narrow_scope(scope, kb_id)),
+        section="embedding", cfg=cfg,
+    )
     tag = active_embed_tag(cfg)
 
 

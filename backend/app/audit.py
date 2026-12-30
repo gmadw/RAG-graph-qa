@@ -257,8 +257,11 @@ REQUIRED_EVENTS = {
     "prompt.draft": "current", "prompt.promote": "current",
     "eval.run": "current", "eval.promote": "current",
     "chat.ask": "current", "retrieve.preview": "current",
-    "rerank.failed": "current", "egress.denied": "pending",
-    "approval.request": "pending", "approval.decide": "pending", "approval.expire": "pending",
+    "rerank.failed": "current", "egress.denied": "current",
+    "monitor.drift": "conditional", "config.auto_rollback": "conditional",
+    "egress.disabled": "conditional",
+    "approval.request": "current", "approval.decide": "current", "approval.expire": "current",
+    "approval.reauth": "current", "approval.consume": "current",
     "audit.export": "current", "audit.archive": "current",
     "job.failed": "current", "citation.replace": "current",
     "citation.abstain": "current", "acl.denied": "current",
@@ -359,10 +362,13 @@ def coverage_report() -> dict:
         ).fetchall()]
     chain = verify_chain()
     present = {r["action"] for r in rows}
-    missing, pending, covered = [], [], []
+    missing, pending, conditional, covered = [], [], [], []
     for action, state in REQUIRED_EVENTS.items():
         if state == "pending":
             pending.append(action)
+            continue
+        if state == "conditional":
+            conditional.append(action)
             continue
         if action in present:
             covered.append(action)
@@ -382,10 +388,12 @@ def coverage_report() -> dict:
         "ok": ok,
         "total_events": len(rows),
         "chain": chain,
-        "required": len(REQUIRED_EVENTS) - len(pending) + 1,  # 含 mcp.<tool>
+        "required": len(REQUIRED_EVENTS) - len(pending) - len(conditional) + 1,  # 含 mcp.<tool>
         "covered": len(covered) + (1 if mcp_ok else 0),
         "missing": sorted(missing),
         "pending": sorted(pending),
+        "conditional": sorted(conditional),
+        "conditional_observed": sorted(a for a in conditional if a in present),
         "field_errors": bad_fields[:50],
         "sensitive_leaks": leaks[:50],
     }

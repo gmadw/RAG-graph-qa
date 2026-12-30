@@ -60,6 +60,44 @@ LLM 调用失败时，错误文本会被截断后写入文档 `error` 字段并�
 限制响应体积（2MB）与超时。但**网页正文属于不可信输入**，可能包含诱导模型的
 prompt injection 内容。对来源不明的资料请关闭联网搜索，或只在可信网络中使用。
 
+## 出域分级路由与机密库保护
+
+`app/policy.py` 将每个模型端点分类为 `local` / `cloud`：环回地址、空 base_url 与
+`security.local_endpoints` 白名单（精确 host、host:port、CIDR）判为本地；**未申报的局域网地址默认从严判为云端**。
+知识库默认密级或文档密级 ≥ 2 时，LLM / Embedding / Rerank / OCR 任一启用云端端点、或开启联网搜索，
+均在 `documents.process_document`、`rag.retrieve`、`rag.answer_stream_events`、`vectorstore.vector_search`
+与 `/api/retrieve-preview` 被代码强制拒绝（SSE 发送 `error` 事件），写 `egress.denied` 审计且 provider 零调用。
+`security.egress_enforce=false` 仅供排障，关闭时写 `egress.disabled` 审计。
+
+云端供应商的四件合同事（是否用于训练、留存/ZDR、处理地域、子处理方与审计权）见
+`docs/security/vendor-data-policy.md`，为**待官方原文复核线索**；未复核预设可被 L0/L1 使用但设置页黄色提醒，
+`/api/providers/acks` 记录复核人/日期。去标识化与向量同级保护要求见 `docs/security/data-classification.md`。
+
+## 审批与分级放权
+
+四级模型（L0 辅助 / L1 建议 / L2 执行 / L3 托管）及准入/退出条件见 `docs/security/authority-levels.md`。
+`team` 模式下，删除知识库、批量删除（>10 篇或清空库）、ACL 提权至 admin、文档提升 L2/L3、
+导出审计日志均需复认证（口令 + 服务端推导确认串）；双管理员部署要求两个不同 admin 批准，
+单管理员以「复认证 + 证据包 + 审计（标注 `degraded:true`）」降级。审批 30 分钟有效，
+执行时一次性原子消费 `approval_id` 并校验 `payload_hash` 防止重放与参数调包；过期/拒绝/自审均写审计。
+L3 托管动作按 24h 任务失败率与最近评测结果自动降级，状态见 `/api/health.authority`。
+
+## 去标识化、审计留存与合规边界
+
+`redaction.enabled` 默认启用，知识库级 `redaction_policy`（`off|basic|strict`）默认 `off`，因此存量语料不被改写；
+新建机密库建议 `strict`。识别中国大陆手机号、18 位身份证（校验位）、16–19 位银行卡（Luhn）、邮箱、IPv4，
+按文本内序号稳定替换为 `[手机号_1]` 等占位符，**不保存反查映射表**；在入库/embedding 前、送外部 API 前、
+日志与审计落盘前三处强制接入。
+
+**去标识化 ≠ 匿名化**（《个人信息保护法》第 4 条）：处理后数据仍属个人信息，稠密向量可被部分反演，
+向量库文件须与源文档同级保护。本方案不做应用层静态加密，部署要求操作系统磁盘加密
+（BitLocker / FileVault）并限制 `backend/data/` 的文件权限。审计表 append-only + 哈希链，
+留存默认 1095 天（下限 180），默认只归档不删除（`audit.auto_prune=false`）；
+用 `backend/scripts/verify_audit.py` 校验链与必记事件覆盖。
+
+> 上述 G5 机制已缓解上文 #1（非回环监听强制 team）、#2（CORS 限制回环来源）与 #4（单文件大小上限）；
+> #5 的 SSRF 风险仍需部署侧在网络层限制出站目标。
+
 ## 报告漏洞
 
 - 通过 GitHub Issues 公开报告（适合已修复或低危问题）

@@ -234,6 +234,8 @@ async def retrieve(query: str, mode_override: str = None, kb_id: int = None,
     t0 = time.perf_counter()
     s = authz.narrow_scope(scope, kb_id)
     cfg = get_settings()
+    from . import policy
+    policy.egress_check(policy.max_sensitivity_for_scope(s), web=bool(web), cfg=cfg)
     rcfg = cfg.get("retrieval", {})
     mode = mode_override or rcfg.get("mode", "hybrid")
     top_k = int(rcfg.get("top_k", 6))
@@ -629,9 +631,15 @@ async def answer_stream_events(query: str, history: list, mode_override: str = N
                               kb_id: int = None, web: bool = False, reasoning: str = None,
                               scope=None):
 
-    from . import authz
+    from . import authz, policy
     s = authz.narrow_scope(scope, kb_id)
     cfg = get_settings()
+    try:
+        policy.egress_check(policy.max_sensitivity_for_scope(s), web=bool(web), cfg=cfg)
+    except policy.EgressBlocked as e:
+        yield {"event": "error", "data": {"message": str(e)}}
+        yield {"event": "done", "data": {}}
+        return
     mode = mode_override or cfg.get("retrieval", {}).get("mode", "hybrid")
     model_name = (cfg.get("llm") or {}).get("model") or "?"
     window = context_window_tokens(cfg.get("llm") or {})

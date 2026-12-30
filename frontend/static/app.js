@@ -148,17 +148,42 @@ async function loadSyncStatus(kbId = currentKbId) {
   } catch (e) {}
 }
 
-async function loadIndexStatus() {
+async function loadHealthBanner() {
   try {
-    const st = await api("/api/index/status");
+    const st = await api("/api/health");
     const banner = $("#index-banner");
     if (!banner) return;
-    const n = st.pending_reembed || 0;
+    const lines = [];
+    const n = (st.index && st.index.pending_reembed) || 0;
     if (n > 0) {
+      lines.push(`有 ${n} 篇文档待重新嵌入；检索暂用旧索引，完成后自动切换。`);
+    }
+    const eg = st.egress || {};
+    if (eg.local_ready === false) {
+      lines.push("当前存在云端模型端点；机密/绝密知识库仅允许本地模型且禁止联网搜索，请先切换 Ollama 本地预设。");
+    }
+    const unack = eg.unacknowledged_cloud || [];
+    if (unack.length) {
+      lines.push("未复核数据政策的云端预设：" + unack.map(escapeHtml).join("、") + "（详见 SECURITY.md）。");
+    }
+    if (st.monitor && st.monitor.degraded) {
+      lines.push("检索质量监测告警：" + escapeHtml(st.monitor.reason || "指标出现漂移"));
+    }
+    if (lines.length) {
       banner.hidden = false;
-      banner.textContent = `有 ${n} 篇文档待重新嵌入（目标 ${st.pending_embed_tag}）；检索暂用旧索引 ${st.active_embed_tag}，完成后自动切换。`;
+      banner.innerHTML = lines.map((x) => `<div>${x}</div>`).join("");
     } else {
       banner.hidden = true;
+    }
+    const box = $("#egress-status");
+    if (box && eg.sections) {
+      box.innerHTML = Object.entries(eg.sections).map(([sec, v]) => {
+        const label = sec === "llm" ? "对话模型" : sec === "embedding" ? "向量模型" :
+          sec === "rerank" ? "重排序" : "OCR";
+        const cls = v.class === "local" ? "本地" : "云端";
+        return `<div>${escapeHtml(label)}：${cls}${v.host ? "（" + escapeHtml(v.host) + "）" : ""}` +
+          (v.class === "cloud" ? " — 机密库不可用" : "") + "</div>";
+      }).join("");
     }
   } catch (e) {}
 }
@@ -2306,7 +2331,7 @@ async function boot(force = false) {
     toast("加载知识库失败：" + e.message, false);
   }
   loadKbStatus();
-  loadIndexStatus();
+  loadHealthBanner();
 
 
   const savedChatId = parseInt(localStorage.getItem(CHAT_ID_KEY) || "", 10);
@@ -2321,7 +2346,7 @@ async function boot(force = false) {
     loadOcrTip();
   });
   setInterval(loadKbStatus, 8000);
-  setInterval(loadIndexStatus, 15000);
+  setInterval(loadHealthBanner, 15000);
   setInterval(() => loadSyncStatus(), 60000);
 }
 boot();

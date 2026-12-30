@@ -335,6 +335,7 @@ CREATE TABLE IF NOT EXISTS approvals(
   request_type TEXT NOT NULL, payload TEXT NOT NULL, evidence TEXT DEFAULT '{}',
   requested_by INTEGER, status TEXT DEFAULT 'pending',
   approver_1 INTEGER, approver_2 INTEGER, required INTEGER DEFAULT 1,
+  payload_hash TEXT DEFAULT '', reauth_at REAL, used_at REAL,
   created_at REAL, expires_at REAL, decided_at REAL
 );
 CREATE TABLE IF NOT EXISTS retrieval_logs(
@@ -498,6 +499,11 @@ def _migrate(conn):
     })
     _ensure_columns(conn, "ingestion_jobs", {
         "batch_id": "TEXT DEFAULT ''",
+    })
+    _ensure_columns(conn, "approvals", {
+        "payload_hash": "TEXT DEFAULT ''",
+        "reauth_at": "REAL",
+        "used_at": "REAL",
     })
 
     # 存量数据回填：知识库默认 L1，文档继承所属知识库默认密级

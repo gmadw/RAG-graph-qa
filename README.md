@@ -418,6 +418,58 @@ cd backend && python3 -m pytest tests -q
 > 用根目录 `.venv` 时可改为 `.venv\Scripts\python -m pytest backend/tests -q`
 > （Windows）或 `./.venv/bin/python -m pytest backend/tests -q`（macOS / Linux）。
 
+## 🔐 权限与团队模式
+
+默认 `auth.mode=single`（本机单用户，行为与升级前一致）。团队使用时切换为 `team`：
+`PUT /api/settings {"auth":{"mode":"team"}}`（仅本机可切回 single），首次启动打印 30 分钟一次性初始化令牌，
+用 `POST /api/auth/setup` 创建首个管理员；之后通过 `/api/auth/login` 获取会话 Cookie，或由管理员用
+`backend/scripts/auth_admin.py` / `/api/tokens` 签发带 `scopes.kb_ids` 的 API Token（MCP HTTP 传输强制 Bearer）。
+
+- **角色**：`admin`（系统管理）、`editor`（库 write）、`viewer`（只读）；知识库级 `kb_acl` 支持 `read/write/admin`。
+- **读路径 fail-closed**：所有向量、BM25、图谱、实体、笔记、文档与会话读取在 SQL 层前置按
+  `(kb_id IN … AND sensitivity <= clearance)` 过滤，空权限生成 `1=0`，绝不回退全量。
+- **高危动作审批**：team 模式下删除知识库、批量删除（>10 篇或清空库）、ACL 提权至 admin、
+  提升文档至 L2/L3、导出审计需复认证（口令 + 服务端推导确认串）；双管理员时要求两个不同 admin
+  批准，单管理员以「复认证 + 证据包 + 审计」降级替代。执行时一次性消费 `approval_id` 并校验参数摘要。
+- **出域控制**：知识库密级 ≥ 2 时，LLM / Embedding / Rerank / OCR 必须为本地端点且禁止联网搜索，
+  否则由代码拒绝并写 `egress.denied` 审计。局域网地址须加入 `security.local_endpoints` 白名单。
+
+## 📊 评测与闸门
+
+检索与回答质量由 golden 评测集和闸门守护，配置/模型高危变更需先过闸门才生效：
+
+```bash
+python backend/scripts/export_golden_candidates.py --kb 1 --sample 50 --out candidates.csv
+python backend/evals/run_eval.py --dataset backend/evals/golden/baseline.jsonl --kb 1 --mode hybrid
+python backend/evals/gate.py --run-id <RUN_ID> --baseline backend/evals/baseline.json
+```
+
+- 指标：recall@6、doc_recall@6、mrr@10、ndcg@10、citation_support_rate、coverage、
+  abstention/false_answer、p50/p95 延迟，并检测相对上一已知良好 run 的回归。
+- `evals/baseline.json` 需由熟悉语料的人导出候选、人工标注 ≥200 条并实测确认后将 `confirmed` 置为 `true`；
+  未确认前闸门一律拒绝放行，不会用占位集冒充基线。
+- Prompt 晋级需 `eval_runs.gate_passed=1` 且 `prompt_hash` 与 active 一致：
+  `python backend/evals/promote_prompt.py --name system --version <V> --run-id <ID>`。
+
+## 🩺 系统状态与运维脚本
+
+`GET /api/health`（免登录，仅聚合状态、不含知识库名）返回 `db` / `scheduler` / `sync` / `index` /
+`evals` / `audit` / `egress` / `citations` / `monitor` / `authority`；`?probe=1` 可选探测本地模型可达性。
+
+```bash
+python backend/scripts/backup_db.py                 # SQLite 在线备份（保留最近 10 份）
+python backend/scripts/rebuild_bm25.py              # BM25 FTS5 回填/重建（幂等）
+python backend/scripts/backfill_offsets.py          # 分块原文偏移/页码回填（幂等）
+python backend/scripts/verify_audit.py              # 审计哈希链 + 必记事件覆盖 + 脱敏核查
+python backend/scripts/check_acl.py --suite backend/evals/acl_cases.json  # 越权验收 leak=0
+python backend/scripts/check_milestones.py          # G0–G5 排期里程碑与 DoD 可执行核查
+```
+
+任务持久化在 `ingestion_jobs`，重启后自动恢复未完成任务；文件夹来源知识库由 `scheduler.py` 每 30s
+检查到期同步并把状态写入 `sync_state`，超过 `sync.freshness_sla_minutes` 时 `/api/health.sync_breaches`
+与前端徽标告警；去标识化由 `redaction.enabled`（默认 true）与各库 `redaction_policy`（默认 off）联合控制，
+见 `docs/security/data-classification.md` 中的法律与部署边界。
+
 ## ❓ 常见问题
 
 **Q: 上传后一直显示「处理中」？**

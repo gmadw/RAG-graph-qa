@@ -7,7 +7,7 @@ import json
 import threading
 import time
 
-from . import audit, config, db, folder_source, jobs
+from . import approvals, audit, authority, config, db, folder_source, jobs
 
 DEFAULT_TICK = 30.0
 DEFAULT_INTERVAL_MIN = 15.0
@@ -142,12 +142,23 @@ def tick(now: float | None = None, *, force: bool = False) -> dict:
     """执行一次到期扫描；单线程串行，folder_source 内部另有防重入锁。"""
     with _TICK_LOCK:
         now = time.time() if now is None else float(now)
-        _monthly_archive(now)
-        cfg = _sync_cfg()
-        out = {"scanned": 0, "ok": 0, "failed": 0, "enqueued": 0, "skipped": False}
-        if not cfg["enabled"] and not force:
-            out["skipped"] = True
-            return out
+        db.set_setting("scheduler.last_tick", now)
+        approvals.expire_stale(now)
+        l3 = authority.check_managed(now)
+        out = {"scanned": 0, "ok": 0, "failed": 0, "enqueued": 0, "skipped": False,
+               "l3_managed": l3["managed"]}
+        if not force:
+            if not l3["managed"]:
+                out["skipped"] = True
+                out["reason"] = l3["reason"]
+                return out
+            _monthly_archive(now)
+            cfg = _sync_cfg()
+            if not cfg["enabled"]:
+                out["skipped"] = True
+                return out
+        else:
+            cfg = _sync_cfg()
         interval_s = cfg["interval_minutes"] * 60.0
         for kb in db.list_kbs():
             if not (kb.get("source_dir") or "").strip():
@@ -211,6 +222,8 @@ def _loop() -> None:
     while not _STOP_EVENT.is_set():
         try:
             tick()
+            from . import monitor
+            monitor.daily_tick()
         except Exception as e:
             print(f"[scheduler] tick 异常：{e}", flush=True)
         _STOP_EVENT.wait(_sync_cfg()["tick_seconds"])

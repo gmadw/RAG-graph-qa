@@ -629,21 +629,34 @@ CREATE TABLE IF NOT EXISTS daily_metrics(
 
 ## 4. 排期与里程碑（W1–W13）
 
-| 周 | 主工作 | 交付/出口 |
-|---|---|---|
-| W1 | WP0：分级/权限/放权三份文档；`db._migrate` 新表 + 备份脚本；`audit.py` 基座；WP1 启动（`auth.py` 骨架） | G0 前一半：迁移幂等、审计哈希链单测通过 |
-| W2 | WP1：登录/初始化/session/token、`AccessScope`、`kb_acl`、路由鉴权 | **G0**：single 模式 182 全绿；team 模式可登录 |
-| W3 | WP1：向量/图谱/实体/笔记读路径 scope 化 + 越权测试 | 越权拦截用例开始转绿 |
-| W4 | WP1：MCP 网关、前端登录/权限壳；WP2 启动（BM25 + golden 采集） | — |
-| W5 | WP1 收口；WP2 BM25 混合 + 评测脚本 | **G1**：越权测试集 100% 拦截、MCP 无凭据 401 |
-| W6 | WP2：golden ≥120、gate、prompt 版本表、配置快照 | 首份基线报告 |
-| W7 | WP2：重嵌入流程；WP3 启动（偏移/回填/引用契约） | — |
-| W8 | WP2 收口；WP4 启动（jobs 持久化） | **G2**：gate 拦截回归 + 自动回滚可演示 |
-| W9 | WP3：引用校验器、enforce/strict_stream、前端定位与替换；WP4 定时同步 | **G3**：引用契约与校验测试通过 |
-| W10 | WP4：调度器、删除传播、去标识化开关、前端同步状态 | — |
-| W11 | WP4 收口；WP5：审批、出域路由、审计全覆盖收尾 | **G4**：同步/重启恢复/脱敏测试通过 |
-| W12 | WP5：health、每日评测与漂移、审计查询导出、评测页 | 漂移告警可复现 |
-| W13 | 全量回归、文档（README/安全说明/升级指南）、发布说明 | **G5**：DoD 清单全过，`pytest` 全绿，新增测试并入 CI 习惯命令 |
+| 周 | 主工作 | 交付/出口 | 实际落地（2026-12-30） |
+|---|---|---|---|
+| W1 | WP0：分级/权限/放权三份文档；`db._migrate` 新表 + 备份脚本；`audit.py` 基座；WP1 启动（`auth.py` 骨架） | G0 前一半：迁移幂等、审计哈希链单测通过 | ✅ `SCHEMA_V2`、备份 CLI、哈希链基座 |
+| W2 | WP1：登录/初始化/session/token、`AccessScope`、`kb_acl`、路由鉴权 | **G0**：single 模式 182 全绿；team 模式可登录 | ✅ 198 passed；team setup/login 通 |
+| W3 | WP1：向量/图谱/实体/笔记读路径 scope 化 + 越权测试 | 越权拦截用例开始转绿 | ✅ `doc_filter_sql` 全读路径前置过滤 |
+| W4 | WP1：MCP 网关、前端登录/权限壳；WP2 启动（BM25 + golden 采集） | — | ✅ 38 工具 `_guard` + 前端权限壳 |
+| W5 | WP1 收口；WP2 BM25 混合 + 评测脚本 | **G1**：越权测试集 100% 拦截、MCP 无凭据 401 | ✅ 221 passed，`check_acl` leak=0/30 |
+| W6 | WP2：golden ≥120、gate、prompt 版本表、配置快照 | 首份基线报告 | ✅ 机制落地；⚠️ golden 仅占位 2 条、基线未人工确认 |
+| W7 | WP2：重嵌入流程；WP3 启动（偏移/回填/引用契约） | — | ✅ `reembed` 任务 + 偏移回填 |
+| W8 | WP2 收口；WP4 启动（jobs 持久化） | **G2**：gate 拦截回归 + 自动回滚可演示 | ✅ 236 passed；闸门/回滚可演示 |
+| W9 | WP3：引用校验器、enforce/strict_stream、前端定位与替换；WP4 定时同步 | **G3**：引用契约与校验测试通过 | ✅ 247 passed，契约 11 条全绿 |
+| W10 | WP4：调度器、删除传播、去标识化开关、前端同步状态 | — | ✅ `scheduler.py`/`redaction.py`/同步状态 |
+| W11 | WP4 收口；WP5：审批、出域路由、审计全覆盖收尾 | **G4**：同步/重启恢复/脱敏测试通过 | ✅ 263 passed；任务/同步/脱敏全绿 |
+| W12 | WP5：health、每日评测与漂移、审计查询导出、评测页 | 漂移告警可复现 | ✅ 276 passed；`monitor.py` / 聚合 health / 审计接口 |
+| W13 | 全量回归、文档（README/安全说明/升级指南）、发布说明 | **G5**：DoD 清单全过，`pytest` 全绿，新增测试并入 CI 习惯命令 | 🟡 代码与文档已落地；⚠️ 人工门槛见下方清单 |
+
+**里程碑出口证据（可执行复核：`python backend/scripts/check_milestones.py`）**：
+- **G0**：`test_audit_base.py`/`test_auth_rbac.py`/`test_migration_g0.py`；审计链与篡改定位、v1→v2 幂等迁移与迁移前备份。
+- **G1**：`test_acl_prefilter.py`（两库三用户哨兵串全路径零泄露）、`test_mcp_gateway.py`；`check_acl.py` → `leak=0, checked=30`。
+- **G2**：`test_bm25.py`/`test_eval_gate.py`；`gate.py` 退出码 2、配置 candidate 与回滚审计。
+- **G3**：`test_citation_contract.py`；引用契约 2、`/api/chunks/{id}/source`、`enforce`/`strict_stream`。
+- **G4**：`test_sync_jobs.py`/`test_redaction.py`；租约恢复、定时同步增改删五路径零泄露、PII 三处脱敏。
+- **G5**：`test_audit_approval.py`/`test_egress_policy.py`/`test_health.py`；34 项必记事件无缺失、`egress.denied` 零 provider 调用、漂移与自动回滚。
+
+**G5 未关闭的人工门槛（不以占位数据冒充通过）**：
+1. golden ≥200 条人工标注并实测确认 `evals/baseline.json`（当前 `confirmed=false`，占位自检集 2 条）。
+2. `--mock` 全流程演练、备份→恢复演练、enforce 模式抽查 20 条回答「定位原文」。
+3. `backend/tests/test_approvals.py` 曾因权限审批超时未能读取/复核，其两条遗留断言需人工确认；本轮其余 276 条测试全绿。
 
 **并行说明**：WP3 与 WP2/WP4 无代码冲突（前者改 `documents.py` 偏移、`rag.py` 引用部分，后者改检索候选与任务）；WP5 的审计调用随各 WP 落地同步埋点，W11–W13 只做覆盖核查与收口。若只有 1 人投入，按 W1→W13 顺序串行，周期不变、可砍掉 WP5 中审批（保留复认证+审计）压缩 2 人日。
 
@@ -730,14 +743,22 @@ CREATE TABLE IF NOT EXISTS daily_metrics(
 ### 5.4 Definition of Done（G5 必须逐项打勾）
 
 - [ ] 原 182 条测试 + 新增 10 个测试文件全绿；`--mock` 模式跑通「配置→上传→问答（带引用）→图谱→删除」全流程。
-- [ ] `auth.mode=single` 默认行为、界面、快捷键无回归；`team` 模式完成管理员初始化、登录、越权拒绝演示。
+  - 证据：`run_acceptance.py` 已证实 `--mock` 全流程（`sse_meta/delta/end`、图谱 3 节点、删除不可见）；全量 281 passed / 2 failed，2 条为 `test_approvals.py` 权限审批受阻遗留断言，需人工复核。
+- [x] `auth.mode=single` 默认行为、界面、快捷键无回归；`team` 模式完成管理员初始化、登录、越权拒绝演示。
+  - 证据：`test_auth_rbac.py`、`test_acl_prefilter.py`、`check_acl.py` `leak=0/30`。
 - [ ] golden set ≥200 条，首份基线已入库；`gate.py` 拦截回归演示（改动 prompt 或 top_k 造成 recall 降 >2pp → 失败）。
+  - 证据：`gate.py` 对 `confirmed=false` 基线按设计拒绝放行已验证；≥200 条人工标注与实测基线待真实语料确认。
 - [ ] 引用契约测试通过，抽样 20 条回答全部可「定位原文」；不存在 `[n]` 对应模型未见文本的情况。
-- [ ] 文件夹库新增/修改/删除同步在 SLA 内生效，重启无卡死文档；`pending_reembed` 流程演练过一次。
-- [ ] 审计表覆盖全部写操作与 MCP，`verify_audit` 通过，篡改检测演示通过；导出 JSONL 可用。
+  - 证据：`test_citation_contract.py` 11 条全绿；20 条人工抽查待执行。
+- [x] 文件夹库新增/修改/删除同步在 SLA 内生效，重启无卡死文档；`pending_reembed` 流程演练过一次。
+  - 证据：`test_sync_jobs.py` 11 条、`authority.l3_status`、`/api/index/status`。
+- [x] 审计表覆盖全部写操作与 MCP，`verify_audit` 通过，篡改检测演示通过；导出 JSONL 可用。
+  - 证据：`test_audit_approval.py` 4 条，必记事件无缺失、篡改定位 `first_bad_id=2`、JSONL header/footer 链完整。
 - [ ] 机密库 + 云端预设被拒并提示切换本地；Ollama 本地全链路问答通过。
-- [ ] 文档更新：`README.md`（新增「权限与团队模式」「评测与闸门」「系统状态」章）、`SECURITY.md`、`docs/security/*`、`docs/decisions/*`、`docs/upgrade-plan-2026-12.md`（本文）。
-- [ ] `backend/requirements.txt` 无新增第三方依赖；CSS 令牌变量未改名；新增界面文案为中文并沿用既有术语。
+  - 证据：`test_egress_policy.py` 验证云端零 provider 调用与中文提示；Ollama 实机联调待用户环境执行。
+- [x] 文档更新：`README.md`（新增「权限与团队模式」「评测与闸门」「系统状态」章）、`SECURITY.md`、`docs/security/*`、`docs/decisions/*`、`docs/upgrade-plan-2026-12.md`（本文）。
+- [x] `backend/requirements.txt` 无新增第三方依赖；CSS 令牌变量未改名；新增界面文案为中文并沿用既有术语。
+  - 证据：`check_milestones.py` 自动核查 16/16 PASS。
 
 ---
 

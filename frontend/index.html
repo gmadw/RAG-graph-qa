@@ -388,6 +388,12 @@
             </div>
           </div>
 
+          <div class="card">
+            <h3>模型出域状态</h3>
+            <div class="desc">机密 / 绝密知识库由代码强制要求 LLM、Embedding、Rerank、OCR 全部为本地端点且禁止联网搜索；局域网地址须显式加入 <code>security.local_endpoints</code> 白名单才视为本地。</div>
+            <div id="egress-status" class="hint">正在读取端点分类…</div>
+          </div>
+
           <div style="display:flex;gap:10px;margin-top:4px">
             <button class="primary" id="btn-save-settings" style="padding:9px 28px">保存设置</button>
           </div>

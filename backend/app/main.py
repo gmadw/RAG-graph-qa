@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from . import db, config, config_snapshots, documents, folder_source, graph, jobs, notes, rag, scheduler, auth, authz, audit
+from . import approvals, authority, db, config, config_snapshots, documents, folder_source, graph, jobs, monitor, notes, policy, rag, scheduler, auth, authz, audit
 from .providers import test_section, list_models, ProviderError
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -188,6 +188,95 @@ def _write_kb(request: Request, kb_id: int):
     authz.require_kb_write(_principal(request), kb_id)
 
 
+def _expected_confirm(request_type: str, payload: dict) -> str:
+    """确认文本由服务端推导，客户端无法自定义降低复认证强度。"""
+    if request_type in ("kb.delete", "kb.acl.admin"):
+        kb = db.get_kb(payload.get("kb_id"))
+        return (kb or {}).get("name") or ""
+    if request_type == "doc.batch_delete":
+        return f"删除{len(payload.get('doc_ids') or [])}篇文档"
+    if request_type == "doc.sensitivity.high":
+        doc = db.get_document(payload.get("doc_id"))
+        return (doc or {}).get("filename") or ""
+    if request_type == "audit.export":
+        return str(payload.get("month") or "")
+    return ""
+
+
+def _approval_guard(p, request_type: str, payload: dict, approval_id: int | None,
+                    *, reauth_password: str | None = None,
+                    confirm_text: str | None = None) -> dict:
+    """返回证据包；team 模式强制审批/复认证，single 模式保留审计与证据包。"""
+    if p.auth_mode != "team":
+        return approvals.auto_evidence(request_type, payload)
+    if approval_id:
+        approvals.consume(approval_id, request_type=request_type, payload=payload, actor=p)
+    elif reauth_password is not None or confirm_text is not None:
+        user = auth.get_user(p.user_id) if p.user_id else None
+        approver = {**(user or {}), "role": p.role, "id": p.user_id}
+        res = approvals.request(
+            request_type, payload, requested_by=approver,
+            reauth_password=reauth_password or "", confirm_text=confirm_text or "",
+            expected_confirm=_expected_confirm(request_type, payload),
+        )
+        if res["status"] != "approved":
+            raise HTTPException(409, "复认证已通过，等待其他管理员批准（30 分钟内有效）")
+    else:
+        raise HTTPException(
+            409, "该动作属高危操作：请先复认证申请 approval_id，或携带已批准的 approval_id"
+        )
+    return approvals.auto_evidence(request_type, payload)
+
+
+class ApprovalIn(BaseModel):
+    request_type: str
+    payload: dict = Field(default_factory=dict)
+    reauth_password: str
+    confirm_text: str
+
+
+class ApprovalDecideIn(BaseModel):
+    approve: bool
+    reason: str = ""
+
+
+@app.post("/api/approvals")
+def create_approval(body: ApprovalIn, request: Request):
+    p = _principal(request)
+    authz.require_admin(p)
+    user = auth.get_user(p.user_id) if p.user_id else None
+    approver = {**(user or {}), "role": p.role, "id": p.user_id}
+    try:
+        return approvals.request(
+            body.request_type, body.payload, requested_by=approver,
+            reauth_password=body.reauth_password, confirm_text=body.confirm_text,
+            expected_confirm=_expected_confirm(body.request_type, body.payload),
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
+
+
+@app.get("/api/approvals")
+def list_approvals(request: Request, limit: int = 50):
+    authz.require_admin(_principal(request))
+    return approvals.list_approvals(limit=limit)
+
+
+@app.post("/api/approvals/{approval_id}/decide")
+def decide_approval(approval_id: int, body: ApprovalDecideIn, request: Request):
+    p = _principal(request)
+    authz.require_admin(p)
+    user = auth.get_user(p.user_id) if p.user_id else None
+    approver = {**(user or {}), "role": p.role, "id": p.user_id}
+    try:
+        return approvals.decide(approval_id, approver=approver,
+                                approve=body.approve, reason=body.reason)
+    except (ValueError, PermissionError) as e:
+        raise HTTPException(400, str(e))
+
+
 def _doc_for_write(request: Request, doc_id: int):
     doc = db.get_document(doc_id, scope=_scope(request))
     if not doc:
@@ -253,6 +342,9 @@ class TokenIn(BaseModel):
 
 class AclIn(BaseModel):
     entries: list[dict]
+    approval_id: int | None = None
+    reauth_password: str | None = None
+    confirm_text: str | None = None
 
 
 @app.post("/api/auth/setup")
@@ -316,19 +408,61 @@ def auth_me(request: Request):
 
 
 @app.get("/api/health")
-def health():
+def health(probe: int = 0):
+    conn = db.get_conn()
+    now = time.time()
     chain = audit.verify_chain()
-    last = db.get_conn().execute("SELECT MAX(ts) FROM audit_log").fetchone()[0]
-    wal = str(db.get_conn().execute("PRAGMA journal_mode").fetchone()[0]).lower()
-    rerank_fails = db.get_conn().execute(
+    last = conn.execute("SELECT MAX(ts) FROM audit_log").fetchone()[0]
+    wal = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+    rerank_fails = conn.execute(
         "SELECT COUNT(*) c FROM audit_log WHERE action='rerank.failed' AND ts>?",
-        (time.time() - 300,),
+        (now - 300,),
     ).fetchone()["c"]
+    job_failed_24h = conn.execute(
+        "SELECT COUNT(*) c FROM audit_log WHERE action='job.failed' AND ts>?", (now - 86400,)
+    ).fetchone()["c"]
+    breaches = scheduler.sync_breaches()
+    anon_breaches = [{k: v for k, v in b.items() if k != "name"} for b in breaches]
+    local = policy.local_ready()
+    cfg = config.get_settings()
+    latest_eval = conn.execute(
+        "SELECT id, gate_passed, created_at FROM eval_runs ORDER BY id DESC LIMIT 1"
+    ).fetchone()
     job_counts = jobs.counts()
+    idx_status = conn.execute(
+        "SELECT COUNT(*) c FROM ingestion_jobs WHERE kind='reembed' AND status IN ('pending','running')"
+    ).fetchone()["c"]
     return {
         "version": app.version,
         "auth_mode": auth.auth_mode(),
         "db": {"ok": True, "wal": wal, "user_version": db.SCHEMA_VERSION},
+        "scheduler": {
+            "last_tick": db.get_setting("scheduler.last_tick"),
+            "jobs_pending": job_counts["pending"] + job_counts["running"],
+            "jobs_failed_24h": job_failed_24h,
+        },
+        "sync": {
+            "breaches": anon_breaches,
+            "last_ok": {str(r["kb_id"]): r["last_ok_at"] for r in conn.execute(
+                "SELECT kb_id, last_ok_at FROM sync_state WHERE last_ok_at IS NOT NULL"
+            ).fetchall()},
+        },
+        "index": {"pending_reembed": idx_status,
+                  "active_embed_tag": config.active_embed_tag(cfg)},
+        "evals": {
+            "latest_run": latest_eval["id"] if latest_eval else None,
+            "latest_passed": bool(latest_eval["gate_passed"]) if latest_eval else None,
+            "stale_days": round((now - latest_eval["created_at"]) / 86400, 2) if latest_eval else None,
+        },
+        "egress": {
+            "provider_class": {s: local[s]["class"] for s in policy.SECTIONS},
+            "local_ready": local["all_local"],
+            "sections": local,
+            "unacknowledged_cloud": policy.unacknowledged_cloud(cfg),
+            "ollama_reachable": policy.probe_local_endpoint("llm") if probe else None,
+        },
+        "citations": {"mode": (cfg.get("citations") or {}).get("mode", "warn")},
+        "monitor": monitor.drift_status(now),
         "jobs": {
             "mode": "inline" if jobs.inline_mode() else "worker",
             "pending": job_counts["pending"] + job_counts["running"],
@@ -340,7 +474,8 @@ def health():
             "first_bad_id": chain["first_bad_id"], "last_ts": last,
         },
         "degraded": {"rerank_failed_5m": rerank_fails},
-        "sync_breaches": scheduler.sync_breaches(),
+        "sync_breaches": anon_breaches,
+        "authority": authority.l3_status(),
         "setup_required": auth.auth_mode() == "team" and auth.user_count() == 0,
     }
 
@@ -402,10 +537,16 @@ def verify_audit_api(request: Request):
 
 
 @app.get("/api/audit/export")
-def export_audit_api(month: str, request: Request):
+def export_audit_api(month: str, request: Request, reauth_password: str | None = None):
     p = _principal(request)
     authz.require_admin(p)
     try:
+        if p.auth_mode == "team":
+            user = auth.get_user(p.user_id) if p.user_id else None
+            try:
+                approvals.verify_reauth(user, reauth_password or "", month, month)
+            except PermissionError as e:
+                raise HTTPException(403, str(e))
         path, count = audit.export_month_jsonl(month, actor=p)
     except ValueError as e:
         raise HTTPException(400, str(e))
@@ -415,9 +556,15 @@ def export_audit_api(month: str, request: Request):
 
 
 @app.post("/api/audit/archive")
-def archive_audit_api(month: str, request: Request):
+def archive_audit_api(month: str, request: Request, reauth_password: str | None = None):
     p = _principal(request)
     authz.require_admin(p)
+    if p.auth_mode == "team":
+        user = auth.get_user(p.user_id) if p.user_id else None
+        try:
+            approvals.verify_reauth(user, reauth_password or "", month, month)
+        except PermissionError as e:
+            raise HTTPException(403, str(e))
     try:
         return audit.archive_month(month, actor=p)
     except ValueError as e:
@@ -552,6 +699,16 @@ def put_kb_acl(kb_id: int, body: AclIn, request: Request):
             if not pid.isdigit() or not auth.get_user(int(pid)):
                 raise HTTPException(400, f"用户 {pid} 不存在")
         entries.append((kb_id, ptype, pid, perm, p.user_id, time.time()))
+    after_entries = [
+        {"principal_type": e[1], "principal_id": e[2], "permission": e[3]} for e in entries
+    ]
+    evidence = {}
+    if any(x["permission"] == "admin" for x in after_entries):
+        evidence = _approval_guard(
+            p, "kb.acl.admin", {"kb_id": kb_id, "entries": after_entries},
+            body.approval_id, reauth_password=body.reauth_password,
+            confirm_text=body.confirm_text,
+        )
     with db.write_lock:
         conn = db.get_conn()
         before = [dict(r) for r in conn.execute("SELECT * FROM kb_acl WHERE kb_id=?", (kb_id,)).fetchall()]
@@ -564,9 +721,10 @@ def put_kb_acl(kb_id: int, body: AclIn, request: Request):
     authz.invalidate_acl()
     audit.audit_event("kb.acl.update", actor=p, resource_type="knowledge_base",
                       resource_id=kb_id, kb_id=kb_id,
-                      params={"before": before, "after": [
-                          {"principal_type": e[1], "principal_id": e[2], "permission": e[3]}
-                          for e in entries]})
+                      params={"before": before, "after": after_entries,
+                              "approval_id": body.approval_id,
+                              "evidence": {"affected_principals": evidence.get("affected_principals")}
+                              if evidence else {}})
     return {"ok": True, "entries": len(entries)}
 
 
@@ -575,6 +733,35 @@ def put_kb_acl(kb_id: int, body: AclIn, request: Request):
 @app.get("/api/presets")
 def presets():
     return config.PRESETS
+
+
+class ProviderAckIn(BaseModel):
+    provider: str
+    reviewer: str
+    reviewed_at: str
+    source_url: str = ""
+    training: str = ""
+    retention: str = ""
+    region: str = ""
+    subprocessors: str = ""
+    verdict: str = ""
+
+
+@app.get("/api/providers/acks")
+def get_provider_acks(request: Request):
+    authz.require_admin(_principal(request))
+    return {"acks": policy.provider_acks(),
+            "unacknowledged_cloud": policy.unacknowledged_cloud()}
+
+
+@app.post("/api/providers/acks")
+def put_provider_ack(body: ProviderAckIn, request: Request):
+    authz.require_admin(_principal(request))
+    return {"ok": True, "ack": policy.set_provider_ack(
+        body.provider, reviewer=body.reviewer, reviewed_at=body.reviewed_at,
+        source_url=body.source_url, training=body.training, retention=body.retention,
+        region=body.region, subprocessors=body.subprocessors, verdict=body.verdict,
+    )}
 
 
 @app.get("/api/settings")
@@ -598,6 +785,8 @@ class SettingsIn(BaseModel):
     sync: dict | None = None
     scheduler: dict | None = None
     redaction: dict | None = None
+    evals: dict | None = None
+    monitor: dict | None = None
 
 
 @app.put("/api/settings")
@@ -618,12 +807,28 @@ def put_settings(cfg: SettingsIn, request: Request):
         if auth.auth_mode() == "single" and not is_loopback_host(str(request.client.host if request.client else "")):
             raise HTTPException(400, "非本机访问不能切换为 single 模式")
     if sec_cfg is not None:
+        allowed_sec = {"policy_version", "local_endpoints", "dual_approval", "egress_enforce"}
+        if not set(sec_cfg).issubset(allowed_sec):
+            raise HTTPException(400, "security 设置仅支持 policy_version/local_endpoints/dual_approval/egress_enforce")
         if "policy_version" in sec_cfg:
             db.set_setting("security.policy_version", str(sec_cfg["policy_version"])[:40])
             audit.audit_event("security.policy_version.update", actor=p,
                               params={"policy_version": str(sec_cfg["policy_version"])[:40]})
-        else:
-            raise HTTPException(400, "security 设置仅支持 policy_version")
+        if "local_endpoints" in sec_cfg:
+            raw = sec_cfg["local_endpoints"]
+            val = [str(x).strip() for x in raw.split(",")] if isinstance(raw, str) else [str(x) for x in (raw or [])]
+            val = [x for x in val if x][:50]
+            db.set_setting("security.local_endpoints", val)
+            audit.audit_event("security.local_endpoints.update", actor=p,
+                              params={"endpoints": val})
+        if "dual_approval" in sec_cfg:
+            db.set_setting("security.dual_approval", bool(sec_cfg["dual_approval"]))
+            audit.audit_event("security.dual_approval.update", actor=p,
+                              params={"dual_approval": bool(sec_cfg["dual_approval"])})
+        if "egress_enforce" in sec_cfg:
+            db.set_setting("security.egress_enforce", bool(sec_cfg["egress_enforce"]))
+            audit.audit_event("security.egress_enforce.update", actor=p,
+                              params={"egress_enforce": bool(sec_cfg["egress_enforce"])})
     audit_cfg = data.pop("audit", None)
     if audit_cfg is not None:
         if "retention_days" in audit_cfg:
@@ -778,14 +983,20 @@ def update_kb(kb_id: int, body: KbIn, request: Request):
 
 
 @app.delete("/api/kbs/{kb_id}")
-def delete_kb(kb_id: int, request: Request):
+def delete_kb(kb_id: int, request: Request, approval_id: int | None = None,
+              reauth_password: str | None = None, confirm_text: str | None = None):
     p = _principal(request)
     authz.require_admin(p)
     if not db.kb_exists(kb_id):
         raise HTTPException(404, "知识库不存在")
     if db.count_kbs() <= 1:
         raise HTTPException(400, "至少需要保留一个知识库")
-    before = {"kb": db.get_kb(kb_id), "documents": len(db.list_documents(kb_id))}
+    payload = {"kb_id": kb_id}
+    evidence = _approval_guard(p, "kb.delete", payload, approval_id,
+                               reauth_password=reauth_password, confirm_text=confirm_text)
+    before = {"kb": db.get_kb(kb_id), "documents": len(db.list_documents(kb_id)),
+              "approval_id": approval_id,
+              "evidence": {k: evidence.get(k) for k in ("documents", "chunks", "entities", "backup_path")}}
     removed = db.delete_kb(kb_id)
     authz.invalidate_acl()
     audit.audit_event("kb.delete", actor=p, resource_type="knowledge_base",
@@ -1059,6 +1270,9 @@ def chunk_source(chunk_id: int, request: Request):
 
 class DocSensitivityIn(BaseModel):
     sensitivity: int
+    approval_id: int | None = None
+    reauth_password: str | None = None
+    confirm_text: str | None = None
 
 
 @app.get("/api/documents")
@@ -1083,12 +1297,53 @@ def patch_doc_sensitivity(doc_id: int, body: DocSensitivityIn, request: Request)
     if body.sensitivity < 0 or body.sensitivity > 3:
         raise HTTPException(400, "文档密级须为 0–3")
     old = int(doc.get("sensitivity") or 0)
+    if body.sensitivity >= 2:
+        _approval_guard(p, "doc.sensitivity.high",
+                        {"doc_id": doc_id, "sensitivity": body.sensitivity},
+                        body.approval_id, reauth_password=body.reauth_password,
+                        confirm_text=body.confirm_text)
     db.update_document(doc_id, sensitivity=body.sensitivity)
     authz.invalidate_acl()
     audit.audit_event("doc.sensitivity.update", actor=p, resource_type="document",
                       resource_id=doc_id, kb_id=doc.get("kb_id"),
-                      params={"before": old, "after": body.sensitivity})
+                      params={"before": old, "after": body.sensitivity,
+                              "approval_id": body.approval_id})
     return {"ok": True, "sensitivity": body.sensitivity}
+
+
+class BatchDeleteIn(BaseModel):
+    doc_ids: list[int]
+    approval_id: int | None = None
+    reauth_password: str | None = None
+    confirm_text: str | None = None
+
+
+@app.post("/api/documents/batch-delete")
+def batch_delete_docs(body: BatchDeleteIn, request: Request):
+    p = _principal(request)
+    ids = sorted({int(x) for x in body.doc_ids if str(x).isdigit()})
+    if not ids:
+        raise HTTPException(400, "请选择要删除的文档")
+    docs = [_doc_for_write(request, did) for did in ids]
+    kb_total = {}
+    kb_del = {}
+    for d in docs:
+        kid = d.get("kb_id")
+        if kid is not None:
+            if kid not in kb_total:
+                kb_total[kid] = len(db.list_documents(kid))
+            kb_del[kid] = kb_del.get(kid, 0) + 1
+    clearing = any(kb_total.get(k, 0) <= n for k, n in kb_del.items())
+    if len(ids) > 10 or clearing:
+        _approval_guard(p, "doc.batch_delete", {"doc_ids": ids}, body.approval_id,
+                        reauth_password=body.reauth_password, confirm_text=body.confirm_text)
+    for did in ids:
+        db.delete_document(did)
+    audit.audit_event("doc.batch_delete", actor=p, tool=request.url.path,
+                      resource_type="document", resource_id=ids[0],
+                      params={"doc_ids": ids, "count": len(ids),
+                              "clearing_library": clearing, "approval_id": body.approval_id})
+    return {"ok": True, "deleted": len(ids)}
 
 
 @app.delete("/api/documents/{doc_id}")
@@ -1535,6 +1790,8 @@ async def retrieve_preview(body: RetrieveIn, request: Request):
             body.query, mode_override=body.mode, scope=scope,
             web=bool(body.web)
         )
+    except policy.EgressBlocked as e:
+        return JSONResponse({"error": str(e)}, status_code=403)
     except ProviderError as e:
         audit.audit_event("retrieve.preview", actor=_principal(request), tool=request.url.path,
                           decision="deny", result="error", error=str(e)[:500],

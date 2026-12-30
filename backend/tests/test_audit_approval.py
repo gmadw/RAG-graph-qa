@@ -97,7 +97,9 @@ def test_required_event_matrix_full_coverage(admin_env, monkeypatch):
         did = up.json()["doc_ids"][0]
         assert client.post(f"/api/documents/{did}/reprocess").status_code == 200
         assert client.post(f"/api/documents/{did}/graph").status_code == 200
-        assert client.patch(f"/api/documents/{did}", json={"sensitivity": 2}).status_code == 200
+        assert client.patch(f"/api/documents/{did}", json={
+            "sensitivity": 2, "reauth_password": "password123",
+            "confirm_text": "a.txt"}).status_code == 200
         assert client.post("/api/retrieve-preview", json={"query": "审计", "kb_id": kb,
                                                           "mode": "vector"}).status_code == 200
 
@@ -147,11 +149,24 @@ def test_required_event_matrix_full_coverage(admin_env, monkeypatch):
         fk = client.post("/api/kbs", json={"name": "同步审计库", "source_dir": src})
         assert fk.status_code == 200
 
+        # egress.denied：机密库 + 云端端点被代码强制拦截
+        cfg = config.get_settings()
+        cfg["llm"] = {**cfg["llm"], "base_url": "https://api.example.com/v1", "model": "cloud-x"}
+        config.set_settings_override(cfg)
+        try:
+            blocked = client.post("/api/retrieve-preview",
+                                  json={"query": "出域检查", "kb_id": kb, "mode": "vector"})
+            assert blocked.status_code == 403
+        finally:
+            config.set_settings_override(None)
+
         # audit.export / archive
         month = time.strftime("%Y-%m")
-        exp = client.get("/api/audit/export", params={"month": month})
+        exp = client.get("/api/audit/export", params={
+            "month": month, "reauth_password": "password123"})
         assert exp.status_code == 200
-        assert client.post("/api/audit/archive", params={"month": month}).status_code == 200
+        assert client.post("/api/audit/archive", params={
+            "month": month, "reauth_password": "password123"}).status_code == 200
 
         # acl.denied：viewer 调 admin 接口
         viewer_tok, _ = auth.issue_api_token(
@@ -159,7 +174,13 @@ def test_required_event_matrix_full_coverage(admin_env, monkeypatch):
         assert client.get("/api/users", headers={"Authorization": f"Bearer {viewer_tok}"}).status_code == 403
 
         assert client.delete(f"/api/documents/{did}").status_code == 200
-        assert client.delete(f"/api/kbs/{kb}").status_code == 200
+        assert client.delete(f"/api/kbs/{kb}").status_code == 409
+        ar = client.post("/api/approvals", json={
+            "request_type": "kb.delete", "payload": {"kb_id": kb},
+            "reauth_password": "password123", "confirm_text": "审计库2"})
+        assert ar.status_code == 200, ar.text
+        assert client.delete(f"/api/kbs/{kb}",
+                             params={"approval_id": ar.json()["id"]}).status_code == 200
 
     # config.rollback
     snap = config_snapshots.snapshot_if_high_risk(
@@ -220,6 +241,18 @@ def test_required_event_matrix_full_coverage(admin_env, monkeypatch):
     jobs.run_once()
     assert db.get_conn().execute("SELECT status FROM ingestion_jobs WHERE id=?", (jid,)).fetchone()["status"] == "error"
 
+    # approval.expire：构造一条 pending 审批并触发超时回收
+    from app import approvals
+    with db.write_lock:
+        conn = db.get_conn()
+        conn.execute(
+            "INSERT INTO approvals(request_type,payload,evidence,requested_by,status,required,"
+            "created_at,expires_at) VALUES('kb.delete','{}','{}',?,'pending',1,?,?)",
+            (admin["id"], time.time(), time.time() + 60),
+        )
+        conn.commit()
+    assert approvals.expire_stale(now=time.time() + 3600) >= 1
+
     report = audit.coverage_report()
     assert report["missing"] == [], f"缺失必记事件：{report['missing']}"
     assert report["field_errors"] == []
@@ -241,12 +274,14 @@ def test_audit_query_verify_export_and_tamper(admin_env):
         assert verify["chain"]["ok"] is True and verify["sensitive_leaks"] == []
 
         month = time.strftime("%Y-%m")
-        exp = client.get("/api/audit/export", params={"month": month})
+        exp = client.get("/api/audit/export", params={
+            "month": month, "reauth_password": "password123"})
         assert exp.status_code == 200
         lines = [json.loads(l) for l in exp.text.strip().splitlines()]
         assert lines[0]["kind"] == "header" and lines[-1]["kind"] == "footer"
         assert lines[-1]["last_entry_hash"] == lines[-2]["entry_hash"]
-        assert client.get("/api/audit/export", params={"month": "bad"}).status_code == 400
+        assert client.get("/api/audit/export", params={
+            "month": "bad", "reauth_password": "password123"}).status_code == 400
 
     # 篡改检测（绕过触发器直接改文件不可行时，用 PRAGMA 忽略触发器仅用于破坏链）
     conn = db.get_conn()

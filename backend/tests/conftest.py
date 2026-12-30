@@ -21,7 +21,10 @@ _TABLES = (
     "feedback", "messages", "chats", "entities", "knowledge_bases",
     "users", "settings",
 )
-_FLAT_SETTINGS = ("auth.setup", "auth.mode", "security.acl_epoch", "security.policy_version")
+_FLAT_SETTINGS = ("auth.setup", "auth.mode", "security.acl_epoch", "security.policy_version",
+                  "security.dual_approval", "security.egress_enforce", "security.local_endpoints",
+                  "authority.l3_managed", "provider_policy_ack",
+                  "monitor.degraded", "monitor.last_daily_day", "scheduler.last_tick")
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -34,10 +37,22 @@ def _init_db():
 @pytest.fixture(autouse=True)
 def _clean_db():
     conn = db.get_conn()
+    for trig in ("audit_log_no_update", "audit_log_no_delete"):
+        conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
     for table in _TABLES:
         conn.execute(f"DELETE FROM {table}")
+    conn.execute("DELETE FROM audit_log")
+    conn.execute("DELETE FROM sqlite_sequence WHERE name='audit_log'")
     for key in _FLAT_SETTINGS:
         conn.execute("DELETE FROM settings WHERE key=?", (key,))
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log "
+        "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log "
+        "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;"
+    )
     conn.commit()
 
     db.invalidate_search_cache()
