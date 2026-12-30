@@ -79,6 +79,18 @@ def section_class(section: str, cfg: dict | None = None) -> str:
     return classify_endpoint(sec.get("base_url") or "", cfg)
 
 
+def confidential_kb_count() -> int:
+    """L2/L3 知识库或含 L2/L3 文档的知识库数量（仅聚合数，不泄露库名）。"""
+    conn = db.get_conn()
+    a = conn.execute(
+        "SELECT COUNT(*) c FROM knowledge_bases WHERE COALESCE(default_sensitivity,1) >= 2"
+    ).fetchone()["c"]
+    b = conn.execute(
+        "SELECT COUNT(DISTINCT kb_id) c FROM documents WHERE sensitivity >= 2 AND kb_id IS NOT NULL"
+    ).fetchone()["c"]
+    return int(a or 0) + int(b or 0)
+
+
 def local_ready(cfg: dict | None = None) -> dict:
     """各 section 是否本地且就绪；禁用态视为不外发（ready=True）。"""
     cfg = cfg or config.get_settings()
@@ -95,6 +107,7 @@ def local_ready(cfg: dict | None = None) -> dict:
             "provider": str(sec.get("provider") or ""),
         }
     out["all_local"] = all(v["ready"] for v in out.values())
+    out["confidential_kbs"] = confidential_kb_count()
     return out
 
 

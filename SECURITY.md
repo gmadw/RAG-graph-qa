@@ -59,6 +59,11 @@ prompt injection 内容。对来源不明的资料请关闭联网搜索，或只
 
 ## 出域分级路由与机密库保护
 
+**机密性判定入口**：知识库表 `knowledge_bases.default_sensitivity`（1=L1 普通、2=L2 机密、3=L3 绝密）
+与单篇 `documents.sensitivity` 是唯一判定依据；前端在「新建知识库」「文档库 → 设置密级」「管理与审计 → 知识库密级与 ACL」
+设置库级默认密级，单篇密级在文档列表下拉调整；API 为 `POST/PUT /api/kbs` 与 `PATCH /api/documents/{id}`。
+库升密会同步提升库内低密级文档（fail-closed），降密不自动下调单篇已标注密级，变更写 `kb.sensitivity.update` 审计并失效 ACL 缓存。
+
 `app/policy.py` 将每个模型端点分类为 `local` / `cloud`：环回地址、空 base_url 与
 `security.local_endpoints` 白名单（精确 host、host:port、CIDR）判为本地；**未申报的局域网地址默认从严判为云端**。
 知识库默认密级或文档密级 ≥ 2 时，LLM / Embedding / Rerank / OCR 任一启用云端端点、或开启联网搜索，

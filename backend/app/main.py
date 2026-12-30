@@ -461,6 +461,7 @@ def health(probe: int = 0):
         "egress": {
             "provider_class": {s: local[s]["class"] for s in policy.SECTIONS},
             "local_ready": local["all_local"],
+            "confidential_kbs": local["confidential_kbs"],
             "sections": local,
             "unacknowledged_cloud": policy.unacknowledged_cloud(cfg),
             "ollama_reachable": policy.probe_local_endpoint("llm") if probe else None,
@@ -926,6 +927,19 @@ class KbIn(BaseModel):
 
     source_dir: str | None = None
     redaction_policy: str | None = None
+    default_sensitivity: int | None = None
+
+
+def _sensitivity_level(value, *, allow_none=False) -> int | None:
+    if value is None and allow_none:
+        return None
+    try:
+        level = int(value)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "密级须为 1（L1 普通）、2（L2 机密）或 3（L3 绝密）")
+    if level not in (1, 2, 3):
+        raise HTTPException(400, "密级须为 1（L1 普通）、2（L2 机密）或 3（L3 绝密）")
+    return level
 
 
 @app.get("/api/kbs")
@@ -952,11 +966,15 @@ async def create_kb(body: KbIn, request: Request):
     policy = redaction.normalize_policy(body.redaction_policy or "off")
     if body.redaction_policy and policy != str(body.redaction_policy).lower():
         raise HTTPException(400, "redaction_policy 须为 off/basic/strict")
-    kb_id = db.create_kb(name, body.description or "", source_dir, redaction_policy=policy)
+    sensitivity = _sensitivity_level(body.default_sensitivity) if body.default_sensitivity is not None else 1
+    if sensitivity >= 2 and body.redaction_policy is None:
+        policy = "strict"
+    kb_id = db.create_kb(name, body.description or "", source_dir,
+                         redaction_policy=policy, default_sensitivity=sensitivity)
     audit.audit_event("kb.create", actor=_principal(request), tool=request.url.path,
                       resource_type="knowledge_base", resource_id=kb_id, kb_id=kb_id,
                       params={"name": name, "source_dir": bool(source_dir),
-                              "redaction_policy": policy})
+                              "redaction_policy": policy, "default_sensitivity": sensitivity})
     if not source_dir:
         return {"ok": True, "id": kb_id}
     try:
@@ -989,14 +1007,35 @@ def update_kb(kb_id: int, body: KbIn, request: Request):
         policy = redaction.normalize_policy(body.redaction_policy)
         if policy != str(body.redaction_policy).lower():
             raise HTTPException(400, "redaction_policy 须为 off/basic/strict")
+    sensitivity = _sensitivity_level(body.default_sensitivity, allow_none=True)
     before = db.get_kb(kb_id)
-    db.rename_kb(kb_id, name, body.description, redaction_policy=policy)
+    upgraded_docs = 0
+    if sensitivity is not None and sensitivity > int(before.get("default_sensitivity") or 1):
+        # 库升密时存量文档不得滞留在更低密级（fail-closed）；降密不自动下调单篇密级
+        with db.write_lock:
+            conn = db.get_conn()
+            cur = conn.execute(
+                "UPDATE documents SET sensitivity=? WHERE kb_id=? AND sensitivity < ?",
+                (sensitivity, kb_id, sensitivity),
+            )
+            upgraded_docs = cur.rowcount
+            conn.commit()
+    db.rename_kb(kb_id, name, body.description, redaction_policy=policy,
+                 default_sensitivity=sensitivity)
     after = db.get_kb(kb_id)
     audit.audit_event("kb.update", actor=_principal(request), tool=request.url.path,
                       resource_type="knowledge_base", resource_id=kb_id, kb_id=kb_id,
-                      params={"before": {k: before.get(k) for k in ("name", "description", "redaction_policy")},
-                              "after": {k: after.get(k) for k in ("name", "description", "redaction_policy")}})
-    return {"ok": True}
+                      params={"before": {k: before.get(k) for k in ("name", "description", "redaction_policy", "default_sensitivity")},
+                              "after": {k: after.get(k) for k in ("name", "description", "redaction_policy", "default_sensitivity")},
+                              "upgraded_docs": upgraded_docs})
+    if sensitivity is not None and sensitivity != int(before.get("default_sensitivity") or 1):
+        authz.invalidate_acl()
+        audit.audit_event("kb.sensitivity.update", actor=_principal(request),
+                          tool=request.url.path, resource_type="knowledge_base",
+                          resource_id=kb_id, kb_id=kb_id,
+                          params={"before": before.get("default_sensitivity"),
+                                  "after": sensitivity, "upgraded_docs": upgraded_docs})
+    return {"ok": True, "upgraded_docs": upgraded_docs}
 
 
 @app.delete("/api/kbs/{kb_id}")

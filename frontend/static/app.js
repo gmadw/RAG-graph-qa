@@ -121,6 +121,49 @@ function renderKbSource() {
     badge.className = "sync-badge muted";
     text.textContent = "手动上传型知识库，无上游目录可自动同步";
   }
+  const sens = Number((kb && kb.default_sensitivity) || 1);
+  const sb = $("#kb-sens-badge");
+  if (sb) {
+    sb.textContent = sens === 3 ? "L3 绝密" : sens === 2 ? "L2 机密" : "L1 普通";
+    sb.className = "sens-badge" + (sens >= 2 ? " confidential" : "");
+    sb.title = sens >= 2 ? "仅允许本地模型且禁止联网搜索；点「设置密级」可调整" : "密级 1：允许云端模型与联网";
+  }
+  const sbBtn = $("#btn-kb-sensitivity");
+  if (sbBtn) sbBtn.style.display = isAdminUser() ? "" : "none";
+}
+
+function isAdminUser() {
+  return AUTH_MODE === "single" || (PRINCIPAL && PRINCIPAL.role === "admin");
+}
+function canWriteCurrentKb() {
+  return isAdminUser() || (PRINCIPAL && ["editor", "admin"].includes(PRINCIPAL.role));
+}
+function sensitivityLabel(v) {
+  const n = Number(v || 1);
+  return n === 3 ? "L3 绝密" : n === 2 ? "L2 机密" : "L1 普通";
+}
+
+async function changeKbSensitivity(kb) {
+  if (!kb) return;
+  const cur = Number(kb.default_sensitivity || 1);
+  const choice = prompt(
+    `设置知识库「${kb.name}」的默认密级：\n1 = L1 普通\n2 = L2 机密（仅本地模型、禁止联网、默认严格脱敏）\n3 = L3 绝密（同 L2）\n\n当前：${cur}`,
+    String(cur)
+  );
+  if (choice === null) return;
+  const level = Number(choice);
+  if (![1, 2, 3].includes(level)) return toast("密级须为 1/2/3", false);
+  try {
+    const r = await api(`/api/kbs/${kb.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ name: kb.name, description: kb.description || "", default_sensitivity: level }),
+    });
+    toast(`已设为 ${sensitivityLabel(level)}` + (r.upgraded_docs ? `，同步提升 ${r.upgraded_docs} 篇存量文档` : ""));
+    await loadKbs();
+    renderKbSource();
+    loadHealthBanner();
+    loadDocs();
+  } catch (e) { toast(e.message, false); }
 }
 
 async function loadSyncStatus(kbId = currentKbId) {
@@ -160,7 +203,11 @@ async function loadHealthBanner() {
     }
     const eg = st.egress || {};
     if (eg.local_ready === false) {
-      lines.push("当前存在云端模型端点；机密/绝密知识库仅允许本地模型且禁止联网搜索，请先切换 Ollama 本地预设。");
+      if ((eg.confidential_kbs || 0) > 0) {
+        lines.push(`检测到 ${eg.confidential_kbs} 个机密/绝密知识库；当前存在云端模型端点，已按出域策略禁止使用，请先切换本地预设。`);
+      } else {
+        lines.push("当前使用云端模型端点（L1 普通知识库可用）；若需索引机密/绝密资料，请在「文档库 → 设置密级」将知识库设为 L2/L3 并切换本地预设。");
+      }
     }
     const unack = eg.unacknowledged_cloud || [];
     if (unack.length) {
@@ -337,6 +384,8 @@ $("#kb-create").addEventListener("click", async () => {
     if (sourceDir) body.source_dir = sourceDir;
     const policyEl = $("#kb-redaction-policy");
     if (policyEl) body.redaction_policy = policyEl.value;
+    const sensEl = $("#kb-sensitivity");
+    if (sensEl) body.default_sensitivity = Number(sensEl.value);
     const r = await api("/api/kbs", { method: "POST", body: JSON.stringify(body) });
     closeKbModal();
     await loadKbs();
@@ -430,6 +479,7 @@ $("#nav").addEventListener("click", (e) => {
   if (view === "docs") loadDocs();
   if (view === "graph") initGraph();
   if (view === "settings") loadSettings();
+  if (view === "admin") loadAdminView();
 });
 
 
@@ -1187,6 +1237,13 @@ async function loadDocs() {
       <td class="num">${d.chunk_count || "-"}</td>
       <td class="num">${d.triple_count || "-"}</td>
       <td style="font-size:11px;color:var(--muted)">${escapeHtml((d.embed_tag || "").split("::")[1] || "-")}</td>
+      <td>${canWriteCurrentKb()
+        ? `<select class="sens-select l${Number(d.sensitivity || 1)}" data-sens-doc="${d.id}" title="修改单篇密级（L2/L3 受出域策略保护）">
+            <option value="1" ${Number(d.sensitivity || 1) === 1 ? "selected" : ""}>L1</option>
+            <option value="2" ${Number(d.sensitivity || 1) === 2 ? "selected" : ""}>L2</option>
+            <option value="3" ${Number(d.sensitivity || 1) === 3 ? "selected" : ""}>L3</option>
+          </select>`
+        : sensitivityLabel(d.sensitivity)}</td>
       <td class="actions">
         ${d.note_title ? `<button class="small" data-act="links" data-id="${d.id}" title="查看反链接与出链">双链</button>` : ""}
         <button class="small" data-act="reparse" data-id="${d.id}" title="清空分块后重新解析（启用 OCR 后可识别扫描件）">重解析</button>
@@ -1264,6 +1321,36 @@ $("#btn-notes").addEventListener("click", async () => {
   } finally {
     btn.disabled = false;
     btn.textContent = "笔记双链";
+  }
+});
+
+const kbSensBtn = $("#btn-kb-sensitivity");
+if (kbSensBtn) kbSensBtn.addEventListener("click", () => {
+  changeKbSensitivity(KBS.find((k) => k.id === currentKbId));
+});
+
+$("#docs-tbody").addEventListener("change", async (e) => {
+  const sel = e.target.closest("select[data-sens-doc]");
+  if (!sel) return;
+  const id = sel.dataset.sensDoc;
+  const level = Number(sel.value);
+  const doc = DOCS.find((x) => String(x.id) === id);
+  const body = { sensitivity: level };
+  if (AUTH_MODE === "team") {
+    if (level >= 2) {
+      const pw = prompt(`将「${doc ? doc.filename : "文档 " + id}」设为 ${sensitivityLabel(level)} 需复认证。\n请输入本人口令（确认串：${doc ? doc.filename : id}）：`);
+      if (pw === null) { loadDocs(); return; }
+      body.reauth_password = pw;
+      body.confirm_text = doc ? doc.filename : id;
+    }
+  }
+  try {
+    await api(`/api/documents/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+    toast("密级已更新：" + sensitivityLabel(level));
+    loadHealthBanner();
+  } catch (err) {
+    toast(err.message, false);
+    loadDocs();
   }
 });
 
@@ -2231,11 +2318,14 @@ function applyPermissions(me) {
     $("#auth-user").textContent = PRINCIPAL.username;
     $("#auth-role").textContent = `${PRINCIPAL.role} · 密级 ${PRINCIPAL.clearance}`;
   }
-  const isAdmin = AUTH_MODE === "single" || (PRINCIPAL && PRINCIPAL.role === "admin");
+  const isAdmin = isAdminUser();
   const settingsNav = $('#nav [data-view="settings"]');
   if (settingsNav) settingsNav.style.display = isAdmin ? "" : "none";
+  const adminNav = $("#nav-admin");
+  if (adminNav) adminNav.style.display = isAdmin ? "" : "none";
   const delKb = $("#btn-del-kb");
   if (delKb) delKb.style.display = isAdmin ? "" : "none";
+  renderKbSource();
 }
 
 function showAuthOverlay(setupRequired) {
@@ -2349,4 +2439,237 @@ async function boot(force = false) {
   setInterval(loadHealthBanner, 15000);
   setInterval(() => loadSyncStatus(), 60000);
 }
+/* ==================== 管理与审计（admin 专用） ==================== */
+let ADMIN_TAB = "acl";
+
+function adminKbOptions() {
+  const sel = $("#admin-acl-kb");
+  if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = KBS.map((k) => `<option value="${k.id}">${escapeHtml(k.name)}（${sensitivityLabel(k.default_sensitivity)}）</option>`).join("");
+  if (prev && KBS.some((k) => String(k.id) === prev)) sel.value = prev;
+  else if (currentKbId != null) sel.value = String(currentKbId);
+}
+function adminSyncKbFields() {
+  const id = Number($("#admin-acl-kb")?.value);
+  const kb = KBS.find((k) => k.id === id);
+  if (!kb) return;
+  $("#admin-acl-sensitivity").value = String(Number(kb.default_sensitivity || 1));
+  $("#admin-acl-redaction").value = kb.redaction_policy || "off";
+  $("#admin-acl-hint").textContent = Number(kb.default_sensitivity || 1) >= 2
+    ? "该库为机密/绝密级：云端模型端点与联网搜索将被强制拦截（egress.denied 审计）。"
+    : "L1 普通库；设为 L2/L3 后即刻启用出域限制。";
+  loadAclEntries(id);
+}
+async function loadAclEntries(kbId) {
+  const box = $("#admin-acl-list");
+  if (!box) return;
+  try {
+    const rows = await api(`/api/kbs/${kbId}/acl`);
+    box.innerHTML = rows.length ? rows.map((r) => `
+      <div class="admin-row"><span>${r.principal_type === "user" ? "用户 #" : "角色"} ${escapeHtml(r.principal_id)}</span>
+      <code>${escapeHtml(r.permission)}</code><span class="grow"></span>
+      <button class="small danger" data-acl-del="${escapeHtml(r.principal_type)}|${escapeHtml(r.principal_id)}|${escapeHtml(r.permission)}">移除</button></div>`).join("")
+      : `<div class="admin-row">暂无单独 ACL 条目（admin 全局可访问所有知识库）</div>`;
+  } catch (e) { box.innerHTML = `<div class="admin-row" style="color:var(--red)">${escapeHtml(e.message)}</div>`; }
+}
+async function loadAdminTab(tab) {
+  ADMIN_TAB = tab || "acl";
+  $$("#admin-tabs .small").forEach((b) => b.classList.toggle("active", b.dataset.adminTab === ADMIN_TAB));
+  $$(".admin-panel").forEach((p) => { p.hidden = p.id !== "admin-" + ADMIN_TAB; });
+  if (ADMIN_TAB === "acl") { adminKbOptions(); adminSyncKbFields(); }
+  if (ADMIN_TAB === "users") await loadUsersPanel();
+  if (ADMIN_TAB === "evals") await loadEvalsPanel();
+  if (ADMIN_TAB === "audit") await loadAuditPanel();
+  if (ADMIN_TAB === "health") await loadHealthPanel();
+}
+async function loadAdminView() { await loadAdminTab(ADMIN_TAB); }
+
+async function loadUsersPanel() {
+  const box = $("#admin-user-list");
+  try {
+    const users = await api("/api/users");
+    box.innerHTML = users.map((u) => `
+      <div class="admin-row"><b>${escapeHtml(u.username)}</b><span class="grow"></span>
+      <code>#${u.id} · 密级 ${u.clearance} · ${u.disabled ? "已禁用" : "启用"}</code>
+      <select class="sens-select" data-user-role="${u.id}">
+        ${["viewer", "editor", "admin"].map((r) => `<option value="${r}" ${u.role === r ? "selected" : ""}>${r}</option>`).join("")}
+      </select>
+      <button class="small" data-user-toggle="${u.id}" data-disabled="${u.disabled ? "1" : "0"}">${u.disabled ? "启用" : "禁用"}</button></div>`).join("");
+  } catch (e) { box.innerHTML = `<div class="admin-row" style="color:var(--red)">${escapeHtml(e.message)}</div>`; }
+}
+async function loadEvalsPanel() {
+  const box = $("#admin-eval-list");
+  try {
+    const runs = await api("/api/evals");
+    box.innerHTML = runs.length ? runs.map((r) => {
+      const m = r.metrics || {};
+      const gate = r.gate_passed === 1 ? "通过" : r.gate_passed === 0 ? "未通过" : "未判定";
+      return `<div class="admin-row"><b>#${r.id}</b>
+        <span class="grow">recall@6 ${fmt(m["recall@6"])} · doc_recall ${fmt(m["doc_recall@6"])} · mrr@10 ${fmt(m["mrr@10"])} · p95 ${Math.round(m.p95_latency_ms || 0)}ms</span>
+        <code>闸门：${gate} · ${escapeHtml((r.model_sig || "").split("::")[1] || "-")}</code></div>`;
+    }).join("") : `<div class="admin-row">暂无评测记录，请点上方「运行评测」</div>`;
+  } catch (e) { box.innerHTML = `<div class="admin-row" style="color:var(--red)">${escapeHtml(e.message)}</div>`; }
+}
+function fmt(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toFixed(3) : "-";
+}
+async function loadAuditPanel() {
+  const box = $("#admin-audit-list");
+  const q = new URLSearchParams();
+  const action = ($("#admin-audit-action")?.value || "").trim();
+  const actor = ($("#admin-audit-actor")?.value || "").trim();
+  const trace = ($("#admin-audit-trace")?.value || "").trim();
+  if (action) q.set("action", action);
+  if (actor) q.set("actor", actor);
+  if (trace) q.set("trace_id", trace);
+  q.set("page_size", "30");
+  try {
+    const r = await api("/api/audit?" + q.toString());
+    box.innerHTML = `<div class="admin-row"><code>共 ${r.total} 条，显示最近 ${(r.events || []).length} 条</code></div>` +
+      (r.events || []).map((e) => `<div class="admin-row">
+        <code>#${e.id} · ${escapeHtml(e.action)}</code>
+        <span class="grow">${escapeHtml(e.actor_name || "")} · ${escapeHtml(e.decision)}/${escapeHtml(e.result)}</span>
+        <code>${escapeHtml(String(e.trace_id || "").slice(0, 12))}</code></div>`).join("");
+  } catch (e) { box.innerHTML = `<div class="admin-row" style="color:var(--red)">${escapeHtml(e.message)}</div>`; }
+}
+async function loadHealthPanel() {
+  const box = $("#admin-health-box");
+  try {
+    const st = await api("/api/health");
+    const rows = [
+      ["版本 / 认证模式", `${st.version} · ${st.auth_mode}`],
+      ["数据库", `user_version ${st.db?.user_version} · ${st.db?.wal}`],
+      ["审计链", st.audit?.chain_ok ? `连续（${st.audit?.checked} 条）` : "校验失败"],
+      ["任务", `${st.jobs?.mode} · 待处理 ${st.jobs?.pending} · 失败 ${st.jobs?.failed}`],
+      ["同步", `超时 ${(st.sync_breaches || []).length} 库`],
+      ["出域", `本地就绪 ${st.egress?.local_ready ? "是" : "否"} · 机密库 ${st.egress?.confidential_kbs || 0}`],
+      ["引用校验", st.citations?.mode || "-"],
+      ["L3 托管", st.authority?.managed ? "启用" : `已降级（${st.authority?.reason || "-"})`],
+      ["检索漂移", st.monitor?.degraded ? `告警：${st.monitor?.reason || ""}` : "正常"],
+      ["FTS5 / BM25", `${st.degraded?.fts5_available ? "可用" : "不可用"} / ${st.degraded?.bm25_enabled ? "启用" : "已降级"}`],
+    ];
+    box.innerHTML = rows.map(([k, v]) => `<div class="admin-row"><b>${escapeHtml(k)}</b><span class="grow"></span><code>${escapeHtml(v)}</code></div>`).join("");
+  } catch (e) { box.innerHTML = escapeHtml(e.message); }
+}
+
+$("#admin-tabs").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-admin-tab]");
+  if (btn) loadAdminTab(btn.dataset.adminTab);
+});
+$("#admin-acl-kb").addEventListener("change", adminSyncKbFields);
+$("#btn-save-kb-sens").addEventListener("click", async () => {
+  const kb = KBS.find((k) => String(k.id) === $("#admin-acl-kb").value);
+  if (!kb) return;
+  const level = Number($("#admin-acl-sensitivity").value);
+  const policy = $("#admin-acl-redaction").value;
+  try {
+    const r = await api(`/api/kbs/${kb.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ name: kb.name, description: kb.description || "",
+        default_sensitivity: level, redaction_policy: policy }),
+    });
+    toast("知识库密级与脱敏策略已保存" + (r.upgraded_docs ? `，同步提升 ${r.upgraded_docs} 篇文档` : ""));
+    await loadKbs(); renderKbSource(); loadHealthBanner(); adminSyncKbFields(); loadDocs();
+  } catch (e) { toast(e.message, false); }
+});
+$("#btn-add-acl").addEventListener("click", async () => {
+  const kbId = Number($("#admin-acl-kb").value);
+  const body = { entries: [{
+    principal_type: $("#admin-acl-ptype").value,
+    principal_id: $("#admin-acl-pid").value.trim(),
+    permission: $("#admin-acl-perm").value,
+  }] };
+  try {
+    await api(`/api/kbs/${kbId}/acl`, { method: "PUT", body: JSON.stringify(body) });
+    toast("ACL 已更新"); adminSyncKbFields();
+  } catch (e) { toast(e.message, false); }
+});
+$("#admin-acl-list").addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-acl-del]");
+  if (!btn) return;
+  const [ptype, pid, perm] = btn.dataset.aclDel.split("|");
+  const kbId = Number($("#admin-acl-kb").value);
+  const rows = await api(`/api/kbs/${kbId}/acl`);
+  const entries = rows.filter((r) => !(r.principal_type === ptype && r.principal_id === pid && r.permission === perm))
+    .map((r) => ({ principal_type: r.principal_type, principal_id: r.principal_id, permission: r.permission }));
+  try {
+    await api(`/api/kbs/${kbId}/acl`, { method: "PUT", body: JSON.stringify({ entries }) });
+    toast("已移除该权限"); adminSyncKbFields();
+  } catch (e) { toast(e.message, false); }
+});
+$("#btn-create-user").addEventListener("click", async () => {
+  const body = {
+    username: $("#admin-user-name").value.trim(),
+    password: $("#admin-user-pass").value,
+    role: $("#admin-user-role").value,
+    clearance: Number($("#admin-user-clearance").value),
+  };
+  try {
+    await api("/api/users", { method: "POST", body: JSON.stringify(body) });
+    toast("用户已创建"); $("#admin-user-name").value = ""; $("#admin-user-pass").value = "";
+    loadUsersPanel();
+  } catch (e) { toast(e.message, false); }
+});
+$("#admin-user-list").addEventListener("change", async (e) => {
+  const sel = e.target.closest("[data-user-role]");
+  if (!sel) return;
+  try {
+    await api(`/api/users/${sel.dataset.userRole}`, { method: "PATCH", body: JSON.stringify({ role: sel.value }) });
+    toast("角色已更新");
+  } catch (err) { toast(err.message, false); loadUsersPanel(); }
+});
+$("#admin-user-list").addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-user-toggle]");
+  if (!btn) return;
+  const disabled = btn.dataset.disabled !== "1";
+  try {
+    await api(`/api/users/${btn.dataset.userToggle}`, { method: "PATCH", body: JSON.stringify({ disabled }) });
+    toast(disabled ? "用户已禁用" : "用户已启用"); loadUsersPanel();
+  } catch (err) { toast(err.message, false); }
+});
+$("#btn-run-eval").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true; btn.textContent = "运行中…";
+  try {
+    const body = {
+      mode: $("#admin-eval-mode").value,
+      limit: Number($("#admin-eval-limit").value) || 20,
+      no_generate: !$("#admin-eval-generate").checked,
+    };
+    const r = await api("/api/evals/run", { method: "POST", body: JSON.stringify(body) });
+    $("#admin-eval-result").textContent = r.gate
+      ? `评测 #${r.run_id} 完成：闸门${r.gate.passed ? "通过" : "未通过"}（${r.gate.failures.join("；") || "无失败项"}）`
+      : `评测 #${r.run_id} 完成；当前无人工确认基线，未执行闸门判定`;
+    loadEvalsPanel();
+  } catch (err) { toast(err.message, false); }
+  finally { btn.disabled = false; btn.textContent = "运行评测"; }
+});
+$("#btn-audit-query").addEventListener("click", loadAuditPanel);
+$("#btn-audit-verify").addEventListener("click", async () => {
+  try {
+    const r = await api("/api/audit/verify");
+    $("#admin-audit-verify-result").textContent = r.ok
+      ? `校验通过：链连续 ${r.chain?.checked} 条，必记事件 ${r.covered}/${r.required}`
+      : `校验失败：${r.missing?.join("、") || "哈希链或字段异常"}`;
+  } catch (e) { $("#admin-audit-verify-result").textContent = e.message; }
+});
+$("#btn-audit-export").addEventListener("click", async () => {
+  const month = ($("#admin-audit-month").value || "").trim();
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return toast("月份格式须为 YYYY-MM", false);
+  const q = new URLSearchParams({ month });
+  const pw = $("#admin-audit-reauth").value;
+  if (pw) q.set("reauth_password", pw);
+  try {
+    const res = await fetch("/api/audit/export?" + q.toString(), { credentials: "same-origin" });
+    if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.detail || "导出失败"); }
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = `audit-${month}.jsonl`; a.click();
+    URL.revokeObjectURL(a.href);
+    toast("审计 JSONL 已导出");
+  } catch (e) { toast(e.message, false); }
+});
+
 boot();

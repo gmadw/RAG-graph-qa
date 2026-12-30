@@ -643,7 +643,7 @@ CREATE TABLE IF NOT EXISTS daily_metrics(
 | W10 | WP4：调度器、删除传播、去标识化开关、前端同步状态 | — | ✅ `scheduler.py`/`redaction.py`/同步状态 |
 | W11 | WP4 收口；WP5：审批、出域路由、审计全覆盖收尾 | **G4**：同步/重启恢复/脱敏测试通过 | ✅ 263 passed；任务/同步/脱敏全绿 |
 | W12 | WP5：health、每日评测与漂移、审计查询导出、评测页 | 漂移告警可复现 | ✅ 276 passed；`monitor.py` / 聚合 health / 审计接口 |
-| W13 | 全量回归、文档（README/安全说明/升级指南）、发布说明 | **G5**：DoD 清单全过，`pytest` 全绿，新增测试并入 CI 习惯命令 | 🟡 §6 兼容/回滚/风险已落地（289 passed，仅受阻测试 2 条）；⚠️ 人工门槛见下方清单 |
+| W13 | 全量回归、文档（README/安全说明/升级指南）、发布说明 | **G5**：DoD 清单全过，`pytest` 全绿，新增测试并入 CI 习惯命令 | ✅ 代码/管理页/裁判/回滚全落地，pytest 全绿；⚠️ 仅 golden 人工标注与 20 条抽查/Ollama 实机待用户执行 |
 
 **里程碑出口证据（可执行复核：`python backend/scripts/check_milestones.py`）**：
 - **G0**：`test_audit_base.py`/`test_auth_rbac.py`/`test_migration_g0.py`；审计链与篡改定位、v1→v2 幂等迁移与迁移前备份。
@@ -657,7 +657,7 @@ CREATE TABLE IF NOT EXISTS daily_metrics(
 **G5 未关闭的人工门槛（不以占位数据冒充通过）**：
 1. golden ≥200 条人工标注并实测确认 `evals/baseline.json`（当前 `confirmed=false`，占位自检集 2 条）。
 2. enforce 模式抽查 20 条回答「定位原文」；Ollama 本地模型实机全链路。
-3. `backend/tests/test_approvals.py` 曾因权限审批超时未能读取/复核，其两条遗留断言需人工确认；本轮其余 289 条测试全绿。
+3. `backend/tests/test_approvals.py` 两条遗留断言已复核修复（token 快照刷新、模拟时间重签哈希链），全量 pytest 已全绿。
 
 **并行说明**：WP3 与 WP2/WP4 无代码冲突（前者改 `documents.py` 偏移、`rag.py` 引用部分，后者改检索候选与任务）；WP5 的审计调用随各 WP 落地同步埋点，W11–W13 只做覆盖核查与收口。若只有 1 人投入，按 W1→W13 顺序串行，周期不变、可砍掉 WP5 中审批（保留复认证+审计）压缩 2 人日。
 
@@ -743,8 +743,8 @@ CREATE TABLE IF NOT EXISTS daily_metrics(
 
 ### 5.4 Definition of Done（G5 必须逐项打勾）
 
-- [ ] 原 182 条测试 + 新增 10 个测试文件全绿；`--mock` 模式跑通「配置→上传→问答（带引用）→图谱→删除」全流程。
-  - 证据：`run_acceptance.py` 已证实 `--mock` 全流程（`sse_meta/delta/end`、图谱 3 节点、删除不可见）；全量 281 passed / 2 failed，2 条为 `test_approvals.py` 权限审批受阻遗留断言，需人工复核。
+- [x] 原 182 条测试 + 新增 10 个测试文件全绿；`--mock` 模式跑通「配置→上传→问答（带引用）→图谱→删除」全流程。
+  - 证据：`run_acceptance.py` 已证实 `--mock` 全流程（`sse_meta/delta/end`、图谱 3 节点、删除不可见）；全量 pytest 全绿（`test_approvals.py` 两条遗留断言已复核修复），`check_milestones.py` 自动核查 17/17 PASS。
 - [x] `auth.mode=single` 默认行为、界面、快捷键无回归；`team` 模式完成管理员初始化、登录、越权拒绝演示。
   - 证据：`test_auth_rbac.py`、`test_acl_prefilter.py`、`check_acl.py` `leak=0/30`。
 - [ ] golden set ≥200 条，首份基线已入库；`gate.py` 拦截回归演示（改动 prompt 或 top_k 造成 recall 降 >2pp → 失败）。

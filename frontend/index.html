@@ -36,6 +36,10 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="5" cy="6" r="3"/><circle cx="19" cy="6" r="3"/><circle cx="12" cy="19" r="3"/><path d="M7.5 8 10 16M16.5 8 14 16M8 6h8"/></svg>
         知识图谱
       </div>
+      <div class="nav-item" id="nav-admin" data-view="admin" style="display:none">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        管理与审计
+      </div>
       <div class="nav-item" data-view="settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         模型设置
@@ -136,6 +140,8 @@
           <span class="kb-source-label">文件夹来源</span>
           <code id="kb-source-path"></code>
           <span class="sync-badge" id="kb-sync-badge"></span>
+          <span class="sens-badge" id="kb-sens-badge"></span>
+          <button class="small" id="btn-kb-sensitivity" title="设置知识库默认密级（L2/L3 将强制本地模型并禁止联网）">设置密级</button>
           <span class="kb-source-hint" id="kb-sync-text">原地索引，不复制文件；目录内容变化后点「重扫目录」</span>
         </div>
         <div class="upload-zone" id="upload-zone">
@@ -150,7 +156,7 @@
         <div class="table-scroll" id="docs-table-wrap">
           <table class="docs" id="docs-table">
             <thead><tr>
-              <th>文件名</th><th class="num">大小</th><th>状态</th><th class="num">分块</th><th class="num">三元组</th><th>向量模型</th><th class="actions">操作</th>
+              <th>文件名</th><th class="num">大小</th><th>状态</th><th class="num">分块</th><th class="num">三元组</th><th>向量模型</th><th>密级</th><th class="actions">操作</th>
             </tr></thead>
             <tbody id="docs-tbody"></tbody>
           </table>
@@ -401,6 +407,115 @@
       </div>
     </section>
 
+    <section class="view" id="view-admin">
+      <div class="view-header">
+        <h2>管理与审计</h2>
+        <span class="sub">仅管理员可见 · 所有变更写入不可篡改审计</span>
+      </div>
+      <div class="admin-tabs" id="admin-tabs">
+        <button class="small active" data-admin-tab="acl">知识库密级与 ACL</button>
+        <button class="small" data-admin-tab="users">用户</button>
+        <button class="small" data-admin-tab="evals">评测与闸门</button>
+        <button class="small" data-admin-tab="audit">审计查询</button>
+        <button class="small" data-admin-tab="health">系统状态</button>
+      </div>
+      <div class="view-body">
+        <div class="admin-panel" id="admin-acl">
+          <div class="card">
+            <h3>知识库默认密级</h3>
+            <div class="desc">密级在知识库层判定：新建或已有文档继承库默认密级；设为 L2 机密 / L3 绝密后，代码强制 LLM、Embedding、Rerank、OCR 全部使用本地端点且禁止联网搜索，并自动失效检索缓存。调高库密级会同步提升库内低密级文档；调低不会自动降低单篇已标注密级。</div>
+            <div class="field-row">
+              <div class="field"><label>选择知识库</label><select id="admin-acl-kb"></select></div>
+              <div class="field"><label>默认密级</label>
+                <select id="admin-acl-sensitivity">
+                  <option value="1">L1 普通</option><option value="2">L2 机密</option><option value="3">L3 绝密</option>
+                </select>
+              </div>
+              <div class="field"><label>去标识化策略</label>
+                <select id="admin-acl-redaction">
+                  <option value="off">off</option><option value="basic">basic</option><option value="strict">strict</option>
+                </select>
+              </div>
+              <div class="field" style="align-self:flex-end"><button class="primary small" id="btn-save-kb-sens">保存密级与策略</button></div>
+            </div>
+            <div class="hint" id="admin-acl-hint"></div>
+          </div>
+          <div class="card">
+            <h3>知识库访问成员（ACL）</h3>
+            <div class="field-row">
+              <div class="field"><label>主体类型</label><select id="admin-acl-ptype"><option value="user">用户 ID</option><option value="role">角色</option></select></div>
+              <div class="field"><label>主体标识</label><input id="admin-acl-pid" placeholder="用户 ID 或 viewer/editor/admin"></div>
+              <div class="field"><label>权限</label><select id="admin-acl-perm"><option value="read">read</option><option value="write">write</option><option value="admin">admin</option></select></div>
+              <div class="field" style="align-self:flex-end"><button class="small" id="btn-add-acl">添加/更新权限</button></div>
+            </div>
+            <div id="admin-acl-list" class="admin-list"></div>
+          </div>
+        </div>
+
+        <div class="admin-panel" id="admin-users" hidden>
+          <div class="card">
+            <h3>新建用户</h3>
+            <div class="field-row">
+              <div class="field"><label>用户名</label><input id="admin-user-name" placeholder="英文/数字"></div>
+              <div class="field"><label>口令</label><input id="admin-user-pass" type="password" placeholder="至少 8 位"></div>
+              <div class="field"><label>角色</label><select id="admin-user-role"><option value="viewer">viewer</option><option value="editor">editor</option><option value="admin">admin</option></select></div>
+              <div class="field"><label>密级</label><select id="admin-user-clearance"><option value="1">L1</option><option value="2">L2</option><option value="3" selected>L3</option></select></div>
+              <div class="field" style="align-self:flex-end"><button class="small primary" id="btn-create-user">创建</button></div>
+            </div>
+          </div>
+          <div class="card">
+            <h3>用户列表</h3>
+            <div id="admin-user-list" class="admin-list"></div>
+          </div>
+        </div>
+
+        <div class="admin-panel" id="admin-evals" hidden>
+          <div class="card">
+            <h3>运行评测</h3>
+            <div class="desc">使用 golden 集跑检索（可选生成与 LLM 裁判），结果写入 eval_runs；已有人工确认基线时由闸门判定回归。</div>
+            <div class="field-row">
+              <div class="field"><label>检索模式</label><select id="admin-eval-mode"><option value="hybrid">hybrid</option><option value="vector">vector</option><option value="bm25">bm25</option><option value="graph">graph</option></select></div>
+              <div class="field"><label>题目上限</label><input id="admin-eval-limit" type="number" min="1" value="20"></div>
+              <div class="field" style="align-self:flex-end"><label class="switch"><input type="checkbox" id="admin-eval-generate"> 包含生成与引用校验</label></div>
+              <div class="field" style="align-self:flex-end"><button class="small primary" id="btn-run-eval">运行评测</button></div>
+            </div>
+            <div class="hint" id="admin-eval-result"></div>
+          </div>
+          <div class="card">
+            <h3>历史评测</h3>
+            <div id="admin-eval-list" class="admin-list"></div>
+          </div>
+        </div>
+
+        <div class="admin-panel" id="admin-audit" hidden>
+          <div class="card">
+            <h3>审计链校验与查询</h3>
+            <div class="field-row">
+              <div class="field"><label>动作</label><input id="admin-audit-action" placeholder="如 egress.denied"></div>
+              <div class="field"><label>操作人</label><input id="admin-audit-actor" placeholder="用户名"></div>
+              <div class="field"><label>trace_id</label><input id="admin-audit-trace" placeholder="可选"></div>
+              <div class="field" style="align-self:flex-end"><button class="small" id="btn-audit-query">查询</button>
+                <button class="small" id="btn-audit-verify">校验哈希链</button></div>
+            </div>
+            <div class="field-row">
+              <div class="field"><label>导出月份（team 模式须填本人口令）</label><input id="admin-audit-month" placeholder="YYYY-MM"></div>
+              <div class="field"><label>复认证口令</label><input id="admin-audit-reauth" type="password" placeholder="仅导出时需要"></div>
+              <div class="field" style="align-self:flex-end"><button class="small" id="btn-audit-export">导出 JSONL</button></div>
+            </div>
+            <div class="hint" id="admin-audit-verify-result"></div>
+            <div class="admin-list" id="admin-audit-list"></div>
+          </div>
+        </div>
+
+        <div class="admin-panel" id="admin-health" hidden>
+          <div class="card">
+            <h3>聚合系统状态</h3>
+            <div class="hint" id="admin-health-box">加载中…</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
   </main>
 </div>
 
@@ -417,6 +532,14 @@
         <input id="kb-source-input" placeholder="留空表示先建空库，稍后再上传文件">
         <button class="small" id="kb-browse">浏览…</button>
       </span>
+    </label>
+    <label class="kb-field">
+      <span>默认密级（决定出域限制：L2/L3 强制本地模型且禁止联网）</span>
+      <select id="kb-sensitivity">
+        <option value="1">L1 普通（允许云端端点与联网）</option>
+        <option value="2">L2 机密（仅本地模型，禁止联网，默认严格脱敏）</option>
+        <option value="3">L3 绝密（仅本地模型，禁止联网，默认严格脱敏）</option>
+      </select>
     </label>
     <label class="kb-field">
       <span>去标识化策略（需先在模型设置启用总开关）</span>

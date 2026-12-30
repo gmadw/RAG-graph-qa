@@ -18,6 +18,7 @@ if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
 from app import authz, config, db, prompts, rag  # noqa: E402
+from evals import judge  # noqa: E402
 from evals.metrics import aggregate, citation_support, recall_at_k, doc_recall_at_k, mrr_at_k, ndcg_at_k  # noqa: E402
 
 ROOT = BACKEND.parent
@@ -47,7 +48,8 @@ def _load_dataset(path: Path) -> list[dict]:
 
 def run_suite(dataset: str | Path, *, kb: int | None = None, mode: str | None = None,
               limit: int | None = None, no_generate: bool = True,
-              snapshot_id: int | None = None, out: str | Path | None = None) -> dict:
+              snapshot_id: int | None = None, out: str | Path | None = None,
+              use_judge: bool = False) -> dict:
     db.init_db()
     prompts.ensure_seeded()
     rows = _load_dataset(Path(dataset))
@@ -72,6 +74,7 @@ def run_suite(dataset: str | Path, *, kb: int | None = None, mode: str | None = 
 
     t_start = time.perf_counter()
     case_metrics = []
+    judge_meta = []
     if cfg_override is not None:
         config.set_settings_override(cfg_override)
     try:
@@ -115,6 +118,11 @@ def run_suite(dataset: str | Path, *, kb: int | None = None, mode: str | None = 
                         "abstained": abstained,
                         "total_tokens": int(stats.get("total_tokens") or 0),
                     })
+                    if use_judge:
+                        res = await judge.judge_faithfulness(answer, refs)
+                        if res is not None:
+                            item["faithfulness"] = res["score"]
+                            judge_meta.append(res)
                 item["latency_ms"] = round((time.perf_counter() - t0) * 1000)
                 case_metrics.append(item)
         asyncio.run(_run_all())
@@ -151,6 +159,8 @@ def run_suite(dataset: str | Path, *, kb: int | None = None, mode: str | None = 
         "prompt_hash": prompt_hash, "model_sig": model_sig,
         "duration_ms": round((time.perf_counter() - t_start) * 1000),
         "metrics": metrics, "cases": case_metrics,
+        "judge": ({"model": judge_meta[0]["model"], "prompt_hash": judge_meta[0]["prompt_hash"],
+                   "cases": len(judge_meta)} if judge_meta else None),
     }
     if out:
         out_path = Path(out)
@@ -174,10 +184,12 @@ def main():
     parser.add_argument("--generate", dest="no_generate", action="store_false")
     parser.add_argument("--snapshot-id", type=int, default=None)
     parser.add_argument("--out", default=None)
+    parser.add_argument("--judge", action="store_true", help="启用 LLM 裁判计算 faithfulness")
     args = parser.parse_args()
     report = run_suite(
         args.dataset, kb=args.kb, mode=args.mode, limit=args.limit,
         no_generate=args.no_generate, snapshot_id=args.snapshot_id, out=args.out,
+        use_judge=args.judge,
     )
     print(json.dumps({"run_id": report["run_id"], "metrics": report["metrics"],
                       "report_path": report["report_path"]}, ensure_ascii=False, indent=2))

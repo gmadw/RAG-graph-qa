@@ -38,8 +38,14 @@ def _admin_client(user):
     return TestClient(app, headers={"Authorization": f"Bearer {raw}"}), raw
 
 
-def _user_row(user_id):
-    return auth.get_user(user_id)
+def _refresh_token(client, user):
+    """API Token 的 kb_ids 为签发时快照（G1 fail-closed），新建库后需重新签发。"""
+    raw, _ = auth.issue_api_token(
+        user["id"], label="admin",
+        scopes={"kb_ids": "*", "tools": ["*"], "write": True, "admin": True},
+    )
+    client.headers["Authorization"] = f"Bearer {raw}"
+    return raw
 
 
 def test_dual_approval_self_reject_two_approvers_and_one_time_consume(team_admins):
@@ -123,6 +129,7 @@ def test_high_risk_http_routes_enforce_approval_and_evidence(team_admins):
         kr = client.post("/api/kbs", json={"name": "高危库"})
         assert kr.status_code == 200
         kb = kr.json()["id"]
+        _refresh_token(client, a1)
         up = client.post(f"/api/documents/upload?kb_id={kb}", files=[
             ("files", ("d.txt", "内容".encode("utf-8"), "text/plain"))])
         did = up.json()["doc_ids"][0]
@@ -150,6 +157,7 @@ def test_high_risk_http_routes_enforce_approval_and_evidence(team_admins):
 
         # L2/L3 密级、ACL admin 授权、审计导出复认证
         kb2 = client.post("/api/kbs", json={"name": "密级库"}).json()["id"]
+        _refresh_token(client, a1)
         up2 = client.post(f"/api/documents/upload?kb_id={kb2}", files=[
             ("files", ("e.txt", "内容".encode("utf-8"), "text/plain"))])
         did2 = up2.json()["doc_ids"][0]
@@ -206,11 +214,19 @@ def test_l3_managed_auto_downgrade_and_restore(team_admins, tmp_path):
         "SELECT COUNT(*) c FROM audit_log WHERE action='authority.l3_downgrade'"
     ).fetchone()["c"] >= 1
 
-    # 失败记录超出 24h 窗口后恢复托管
+    # 失败记录超出 24h 窗口后恢复托管（测试模拟时间流逝，需按真实算法重签哈希链）
     with db.write_lock:
         conn = db.get_conn()
         conn.execute("DROP TRIGGER audit_log_no_update")
         conn.execute("UPDATE audit_log SET ts=? WHERE action='job.failed'", (time.time() - 90000,))
+        prev = audit.GENESIS_HASH
+        for row in conn.execute("SELECT * FROM audit_log ORDER BY id").fetchall():
+            entry = dict(row)
+            entry["prev_hash"] = prev
+            entry["entry_hash"] = audit._entry_hash(entry)
+            conn.execute("UPDATE audit_log SET prev_hash=?, entry_hash=? WHERE id=?",
+                         (entry["prev_hash"], entry["entry_hash"], entry["id"]))
+            prev = entry["entry_hash"]
         conn.execute("CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log "
                      "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;")
         conn.commit()

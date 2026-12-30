@@ -579,14 +579,15 @@ def set_setting(key: str, value):
 
 
 def create_kb(name: str, description: str = "", source_dir: str = "",
-              redaction_policy: str = "off") -> int:
+              redaction_policy: str = "off", default_sensitivity: int = 1) -> int:
     with write_lock:
         conn = get_conn()
         cur = conn.execute(
-            "INSERT INTO knowledge_bases(name,description,source_dir,redaction_policy,created_at) "
-            "VALUES(?,?,?,?,?)",
+            "INSERT INTO knowledge_bases(name,description,source_dir,redaction_policy,"
+            "default_sensitivity,created_at) VALUES(?,?,?,?,?,?)",
             ((name or "未命名知识库").strip()[:60], (description or "").strip()[:200],
-             (source_dir or "").strip(), redaction_policy or "off", time.time()),
+             (source_dir or "").strip(), redaction_policy or "off",
+             max(1, min(3, int(default_sensitivity or 1))), time.time()),
         )
         conn.commit()
         return cur.lastrowid
@@ -608,6 +609,7 @@ def kb_exists(kb_id) -> bool:
 def list_kbs():
     rows = get_conn().execute(
         "SELECT kb.id, kb.name, kb.description, kb.source_dir, kb.created_at, "
+        " kb.default_sensitivity, kb.redaction_policy, "
         " (SELECT COUNT(*) FROM documents d WHERE d.kb_id=kb.id) AS doc_count, "
         " (SELECT COALESCE(SUM(d.chunk_count),0) FROM documents d WHERE d.kb_id=kb.id) AS chunk_count "
         "FROM knowledge_bases kb ORDER BY kb.id"
@@ -615,12 +617,15 @@ def list_kbs():
     return [dict(r) for r in rows]
 
 
-def rename_kb(kb_id: int, name: str, description: str = None, redaction_policy: str = None):
+def rename_kb(kb_id: int, name: str, description: str = None, redaction_policy: str = None,
+              default_sensitivity: int = None):
     fields = {"name": (name or "").strip()[:60]}
     if description is not None:
         fields["description"] = (description or "").strip()[:200]
     if redaction_policy is not None:
         fields["redaction_policy"] = redaction_policy
+    if default_sensitivity is not None:
+        fields["default_sensitivity"] = max(1, min(3, int(default_sensitivity)))
     with write_lock:
         conn = get_conn()
         conn.execute(

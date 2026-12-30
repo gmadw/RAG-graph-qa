@@ -431,8 +431,12 @@ cd backend && python3 -m pytest tests -q
 - **高危动作审批**：team 模式下删除知识库、批量删除（>10 篇或清空库）、ACL 提权至 admin、
   提升文档至 L2/L3、导出审计需复认证（口令 + 服务端推导确认串）；双管理员时要求两个不同 admin
   批准，单管理员以「复认证 + 证据包 + 审计」降级替代。执行时一次性消费 `approval_id` 并校验参数摘要。
-- **出域控制**：知识库密级 ≥ 2 时，LLM / Embedding / Rerank / OCR 必须为本地端点且禁止联网搜索，
-  否则由代码拒绝并写 `egress.denied` 审计。局域网地址须加入 `security.local_endpoints` 白名单。
+- **密级与出域控制**：知识库默认密级在「新建知识库」下拉或「文档库 → 设置密级 / 管理与审计 → 知识库密级与 ACL」设置
+  （API：`POST/PUT /api/kbs` 的 `default_sensitivity`，1=L1 普通、2=L2 机密、3=L3 绝密；单篇可用
+  `PATCH /api/documents/{id}` 调整）。密级 ≥ 2 时，LLM / Embedding / Rerank / OCR 必须为本地端点且禁止联网搜索，
+  否则由代码拒绝并写 `egress.denied` 审计；局域网地址须加入 `security.local_endpoints` 白名单。
+  新建机密库自动启用 `strict` 去标识化；库升密会同步提升存量低密级文档，降密不会自动降低单篇已标注密级。
+  `/api/health.egress.confidential_kbs` 仅给出机密库数量（不含库名），前端据是否存在机密库显示对应提示。
 
 ## 📊 评测与闸门
 

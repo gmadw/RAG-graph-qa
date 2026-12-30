@@ -7,8 +7,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import httpx
+
 import mcp_server
-from app import db, documents, graph, graph_context, rag
+from app import auth, authz, audit, db, documents, graph, graph_context, rag
 
 
 EXPECTED_TOOLS = {
@@ -291,3 +293,84 @@ def test_stdio_transport_lists_tools():
 )
 def test_clip(value, limit, expected):
     assert mcp_server._clip(value, limit) == expected
+
+
+def _mcp_team(monkeypatch):
+    """§5.1 网关验收夹具：team 模式 + 一名 admin、一名只读 viewer。"""
+    auth.set_auth_mode("team")
+    admin = auth.setup_first_admin(auth.ensure_setup_token(), "mcp_http_admin", "password123")
+    viewer = auth.create_user("mcp_http_viewer", "password123", role="viewer", clearance=2)
+    kb = db.create_kb("MCP 验收库")
+    with db.write_lock:
+        db.get_conn().executemany(
+            "INSERT INTO kb_acl(kb_id,principal_type,principal_id,permission,granted_by,created_at) "
+            "VALUES(?,'user',?,'read',?,?)",
+            [(kb, str(admin["id"]), admin["id"], 0),
+             (kb, str(viewer["id"]), admin["id"], 0)],
+        )
+        db.get_conn().commit()
+    authz.invalidate_acl()
+    doc = db.insert_document("mcp_acl.md", ".md", 10, "", kb_id=kb)
+    return admin, viewer, kb, doc
+
+
+def _issue(user, *, admin=False, write=False):
+    raw, _ = auth.issue_api_token(
+        user["id"], label="mcp-acl",
+        scopes={"kb_ids": "*", "tools": ["*"], "write": write, "admin": admin},
+    )
+    return raw
+
+
+def _http_tool(token, fn, *args, **kwargs):
+    t1 = mcp_server._MCP_TRANSPORT.set("streamable-http")
+    t2 = mcp_server._MCP_AUTH_HEADER.set(f"Bearer {token}" if token else "")
+    try:
+        res = fn(*args, **kwargs)
+        return asyncio.run(res) if asyncio.iscoroutine(res) else res
+    finally:
+        mcp_server._MCP_AUTH_HEADER.reset(t2)
+        mcp_server._MCP_TRANSPORT.reset(t1)
+
+
+def test_http_without_token_is_rejected(monkeypatch):
+    _mcp_team(monkeypatch)
+
+    async def ok_app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def run():
+        t = httpx.ASGITransport(app=mcp_server._McpGatewayASGI(ok_app))
+        async with httpx.AsyncClient(transport=t, base_url="http://test") as client:
+            return await client.post("/mcp", json={"jsonrpc": "2.0", "method": "tools/list", "id": 1})
+
+    res = asyncio.run(run())
+    assert res.status_code == 401
+    assert db.get_conn().execute(
+        "SELECT COUNT(*) c FROM audit_log WHERE action='mcp.http_denied' AND decision='deny'"
+    ).fetchone()["c"] >= 1
+
+
+def test_readonly_token_write_tool_denied_and_audited(monkeypatch, kb_id):
+    _admin, viewer, kb, doc = _mcp_team(monkeypatch)
+    raw = _issue(viewer)
+    result = json.loads(_http_tool(raw, mcp_server.reprocess_document, doc_id=doc))
+    assert "只读" in result["error"]
+    assert db.get_document(doc) is not None
+    rows = db.get_conn().execute(
+        "SELECT * FROM audit_log WHERE action='mcp.reprocess_document' ORDER BY id DESC LIMIT 1"
+    ).fetchall()
+    assert rows and rows[0]["decision"] == "deny"
+    assert audit.verify_chain()["ok"] is True
+
+
+def test_admin_token_delete_requires_confirmation(monkeypatch):
+    admin, _viewer, kb, doc = _mcp_team(monkeypatch)
+    raw = _issue(admin, admin=True, write=True)
+    no_confirm = json.loads(_http_tool(raw, mcp_server.delete_document, doc_id=doc, confirm=False))
+    assert "confirm" in no_confirm["error"]
+    assert db.get_document(doc) is not None
+    ok = json.loads(_http_tool(raw, mcp_server.delete_document, doc_id=doc, confirm=True))
+    assert ok.get("ok") is True
+    assert db.get_document(doc) is None

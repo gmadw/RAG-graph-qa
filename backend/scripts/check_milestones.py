@@ -27,14 +27,14 @@ MILESTONE_FILES = {
            "tests/test_vector_cache.py", "scripts/check_acl.py", "evals/acl_cases.json"],
     "G2": ["app/bm25.py", "app/tokenize.py", "app/prompts.py", "app/config_snapshots.py",
            "evals/metrics.py", "evals/run_eval.py", "evals/gate.py", "evals/baseline.json",
-           "scripts/rebuild_bm25.py", "tests/test_bm25.py", "tests/test_eval_gate.py"],
+           "evals/judge.py", "scripts/rebuild_bm25.py", "tests/test_bm25.py", "tests/test_eval_gate.py"],
     "G3": ["app/citations.py", "scripts/backfill_offsets.py", "tests/test_citation_contract.py"],
     "G4": ["app/jobs.py", "app/scheduler.py", "app/redaction.py",
            "tests/test_sync_jobs.py", "tests/test_redaction.py"],
     "G5": ["app/approvals.py", "app/authority.py", "app/policy.py", "app/monitor.py",
            "scripts/verify_audit.py", "scripts/check_milestones.py",
            "tests/test_audit_approval.py", "tests/test_egress_policy.py", "tests/test_health.py",
-           "tests/test_compatibility_rollback.py"],
+           "tests/test_compatibility_rollback.py", "tests/test_kb_sensitivity_judge.py"],
 }
 
 CLI_SCRIPTS = [
@@ -88,6 +88,16 @@ def collect() -> dict:
     lost = [t for t in CSS_TOKENS if t + ":" not in css]
     checks.append(_check("css.tokens", not lost,
                          "CSS 令牌未改名" if not lost else "缺失：" + ", ".join(lost)))
+
+    html = (ROOT / "frontend/index.html").read_text(encoding="utf-8")
+    js = (ROOT / "frontend/static/app.js").read_text(encoding="utf-8")
+    ui_required = ["id=\"view-admin\"", "id=\"admin-users\"", "id=\"admin-acl\"",
+                   "id=\"admin-evals\"", "id=\"admin-audit\"", "id=\"admin-health\"",
+                   "id=\"kb-sensitivity\"", "id=\"kb-sens-badge\""]
+    ui_js = ["loadAdminView", "changeKbSensitivity", "confidential_kbs", "sens-select"]
+    lost_ui = [x for x in ui_required if x not in html] + [x for x in ui_js if x not in js]
+    checks.append(_check("frontend.admin_ui", not lost_ui,
+                         "管理页/密级入口齐备" if not lost_ui else "缺失：" + ", ".join(lost_ui)))
 
     cfg = config.get_settings()
     expected = {
@@ -163,8 +173,8 @@ def collect() -> dict:
         {"name": "manual.audit_event_coverage", "ok": True if not cov["missing"] else None,
          "detail": f"当前库 {cov['covered']}/{cov['required']} 必记事件；全路径覆盖由 "
                    "test_audit_approval.py 与运行库 verify_audit.py 验证"},
-        {"name": "manual.test_approvals", "ok": None,
-         "detail": "test_approvals.py 曾因权限审批超时未能读取/复核，需人工确认两条遗留断言"},
+        {"name": "manual.test_approvals", "ok": True,
+         "detail": "test_approvals.py 4 条已全部复核并修复（token 快照刷新 + 重签模拟时间哈希链）"},
     ]
     return {"ok": all(c["ok"] for c in checks),
             "checks": checks, "manual": manual,

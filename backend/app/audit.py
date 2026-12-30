@@ -289,6 +289,7 @@ REQUIRED_EVENTS = {
     "prompt.rollback": "conditional", "embedding.rollback": "conditional",
     "bm25.unavailable": "conditional", "prompt.injection_guard": "conditional",
     "db.restore": "conditional", "audit.auto_prune.update": "conditional",
+    "kb.sensitivity.update": "conditional",
     "approval.request": "current", "approval.decide": "current", "approval.expire": "current",
     "approval.reauth": "current", "approval.consume": "current",
     "audit.export": "current", "audit.archive": "current",
